@@ -83,7 +83,6 @@ const HEAD_START: Duration = Duration::from_millis(2500);
 /// Auto: host-reported loss on UDP that counts as bad, and for how long it
 /// has to last before the session moves to TCP.
 const BAD_LOSS_PCT: f32 = 10.0;
-const BAD_FOR: Duration = Duration::from_secs(20);
 /// Auto, on TCP: how often UDP is tried again.
 const UDP_PROBE_EVERY: Duration = Duration::from_secs(300);
 /// Auto: after moving to TCP for loss, stay this long (doubling each time, up to an hour).
@@ -353,8 +352,6 @@ pub struct Sinks {
     pub clip: Arc<crate::transfer::ClipFiles>,
 }
 
-const BAD_P2P_FOR: Duration = Duration::from_secs(12);
-
 enum End {
     UserQuit,
     Fatal(String),
@@ -527,8 +524,9 @@ async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetC
         relay_server: path.relay_server().unwrap_or("").to_string(),
         p2p_fallback_notice: p2p_fallback_notice.unwrap_or_default(),
     });
-    // Auto: since when the host has reported bad loss on UDP.
-    let mut bad_since: Option<Instant> = None;
+    // Leaky-bucket counters over active video intervals (idle 0-fps seconds do not reset!).
+    let mut bad_p2p_score: u32 = 0;
+    let mut bad_udp_score: u32 = 0;
     // Auto, on TCP: try UDP again now and then.
     let mut udp_probe = tokio::time::interval_at(tokio::time::Instant::now() + UDP_PROBE_EVERY, UDP_PROBE_EVERY);
     let mut probe: Option<tokio::task::JoinHandle<bool>> = None;
@@ -634,29 +632,36 @@ async fn run(link: Link, p: &mut Params, cmds: &mut mpsc::UnboundedReceiver<NetC
                     Some(Msg::DisplayChanged(d)) => tracing::info!("host displays changed: {} displays", d.displays.len()),
                     Some(Msg::ServerStats(s)) => {
                         if s.slot == 0 && !via_tcp {
+                            let active_tick = s.bitrate_kbps >= 250 || s.fps >= 4 || s.path_loss_pct > 0.0;
                             let is_p2p_with_relay = matches!(path, nya_transport::PathKind::HolePunchedUdp)
                                 && p.relays.iter().any(|r| r.is_usable());
                             if is_p2p_with_relay {
-                                if s.path_loss_pct >= BAD_LOSS_PCT {
-                                    let since = *bad_since.get_or_insert_with(Instant::now);
-                                    if since.elapsed() >= BAD_P2P_FOR {
-                                        conn.close(0u32.into(), b"p2p_loss_fallback_relay");
-                                        break End::FallbackRelay(format!(
-                                            "P2P 丢包严重（{:.0}%），正在切换至中继",
-                                            s.path_loss_pct
-                                        ));
-                                    }
-                                } else {
-                                    bad_since = None;
+                                if s.path_loss_pct >= 12.0 {
+                                    bad_p2p_score += 2;
+                                } else if s.path_loss_pct >= 5.0
+                                    || (s.path_loss_pct >= 3.0 && s.path_rtt_ms >= 260.0)
+                                {
+                                    bad_p2p_score += 1;
+                                } else if active_tick && s.path_loss_pct < 2.5 {
+                                    bad_p2p_score = bad_p2p_score.saturating_sub(1);
+                                }
+                                if bad_p2p_score >= 6 {
+                                    conn.close(0u32.into(), b"p2p_loss_fallback_relay");
+                                    break End::FallbackRelay(format!(
+                                        "P2P 跨网丢包较高（{:.0}%），正在切换至中继",
+                                        s.path_loss_pct
+                                    ));
                                 }
                             } else if p.transport == Transport::Auto {
-                                if s.path_loss_pct >= BAD_LOSS_PCT {
-                                    let since = *bad_since.get_or_insert_with(Instant::now);
-                                    if since.elapsed() >= BAD_FOR {
-                                        break End::Switch(true, format!("UDP 丢包严重（{:.0}%）", s.path_loss_pct));
-                                    }
-                                } else {
-                                    bad_since = None;
+                                if s.path_loss_pct >= 20.0 {
+                                    bad_udp_score += 2;
+                                } else if s.path_loss_pct >= BAD_LOSS_PCT {
+                                    bad_udp_score += 1;
+                                } else if active_tick && s.path_loss_pct < 4.0 {
+                                    bad_udp_score = bad_udp_score.saturating_sub(1);
+                                }
+                                if bad_udp_score >= 10 {
+                                    break End::Switch(true, format!("UDP 丢包严重（{:.0}%）", s.path_loss_pct));
                                 }
                             }
                         }

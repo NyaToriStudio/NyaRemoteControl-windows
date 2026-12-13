@@ -11,9 +11,9 @@
 //!
 //! | policy   | reacts to                         | sustained | floor |
 //! |----------|-----------------------------------|-----------|-------|
-//! | quality  | backlog > 1 s                     | 2 s       | 60 %  |
-//! | balanced | backlog > 400 ms, queueing delay  | 0.75 s    | 35 %  |
-//! | smooth   | backlog > 200 ms, delay, loss     | 0.5 s     | 15 %  |
+//! | quality  | backlog > 250 ms                  | 0.75 s    | 20 %  |
+//! | balanced | backlog > 220 ms, queueing delay  | 0.75 s    | 20 %  |
+//! | smooth   | backlog > 150 ms, delay, loss     | 0.5 s     | 15 %  |
 //! | fixed    | nothing                           | –         | 100 % |
 //!
 //! Every change costs a keyframe (FFmpeg's NVENC restarts with an IDR frame),
@@ -33,6 +33,8 @@ pub struct Sample {
     /// Total bytes QUIC has put on the wire (for the send rate).
     pub sent_bytes: u64,
     pub backlog_bytes: u64,
+    /// Milliseconds `video_writer` spent waiting for wire drain since the previous sample.
+    pub throttled_ms: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -67,20 +69,20 @@ pub fn policy_name(p: BitratePolicy) -> &'static str {
 fn params(p: BitratePolicy) -> Params {
     match p {
         BitratePolicy::Smooth => Params {
-            backlog_ms: 200,
+            backlog_ms: 150,
             queue: Some((Duration::from_millis(80), 1.0)),
             loss: Some(0.05),
             sustained: 2,
             floor: 0.15,
         },
         BitratePolicy::Balanced => Params {
-            backlog_ms: 400,
+            backlog_ms: 220,
             queue: Some((Duration::from_millis(150), 1.5)),
             loss: None,
             sustained: 3,
-            floor: 0.35,
+            floor: 0.20,
         },
-        _ => Params { backlog_ms: 1000, queue: None, loss: None, sustained: 8, floor: 0.6 },
+        _ => Params { backlog_ms: 250, queue: None, loss: None, sustained: 3, floor: 0.20 },
     }
 }
 
@@ -164,17 +166,20 @@ impl Abr {
         let prev = self.prev.replace(*s);
         if let Some(prev) = prev {
             let dt = (s.now - prev.now).as_secs_f64();
-            if dt > 0.0 && (prev.backlog_bytes > 0 || s.backlog_bytes > 0) {
+            if dt > 0.0 && (prev.backlog_bytes > 0 || s.backlog_bytes > 0 || s.throttled_ms > 0) {
                 let kbps = s.sent_bytes.saturating_sub(prev.sent_bytes) as f64 * 8.0 / 1000.0 / dt;
                 let fresh = self.rate_kbps > 0.0 && s.now - self.rate_at < RATE_FRESH;
                 self.rate_kbps = if fresh { self.rate_kbps * 0.7 + kbps * 0.3 } else { kbps };
                 self.rate_at = s.now;
             }
         }
-        let backlog_ms = s.backlog_bytes * 8 / self.target.max(1) as u64;
-        self.backlog_now_ms = backlog_ms;
-        if backlog_ms > self.p.backlog_ms {
-            return Some(format!("发送积压 {backlog_ms} ms"));
+        let wire_backlog_ms = s.backlog_bytes * 8 / self.target.max(1) as u64;
+        // When `video_writer` actively holds `FrameSent` to prevent multi-frame bufferbloat,
+        // `throttled_ms * 4` projects the prevented queue pressure onto the same ms scale.
+        let effective_backlog_ms = wire_backlog_ms.max(s.throttled_ms.saturating_mul(4));
+        self.backlog_now_ms = wire_backlog_ms;
+        if effective_backlog_ms > self.p.backlog_ms {
+            return Some(format!("发送积压 {effective_backlog_ms} ms"));
         }
         if let Some((fixed, factor)) = self.p.queue {
             let queue = s.rtt.saturating_sub(min_rtt);
@@ -281,6 +286,7 @@ mod tests {
                 sent_packets: self.sent_pk,
                 sent_bytes: self.sent_bytes,
                 backlog_bytes: backlog,
+                throttled_ms: 0,
             })
         }
     }
@@ -312,21 +318,21 @@ mod tests {
     }
 
     #[test]
-    fn quality_needs_long_heavy_backlog_and_keeps_60_percent() {
+    fn quality_adapts_on_sustained_backlog_down_to_20_percent_and_recovers() {
         let mut sim = Sim::new();
         let mut a = Abr::new(10_000, BitratePolicy::Quality, sim.t0).unwrap();
-        // 800 ms backlog is tolerated.
+        // Minor <250 ms backlog is tolerated without IDR keyframe churn.
         for _ in 0..20 {
-            assert!(sim.step(&mut a, 9_000, 30, 0, 1_000_000).is_none());
+            assert!(sim.step(&mut a, 9_000, 30, 0, 250_000).is_none());
         }
-        // 2 s of >1 s backlog while only 3 Mbit/s get through.
+        // Constrained 1.5 Mbit/s P2P link: steps down smoothly to the 20 % floor (2_000 kbps).
         let mut last = None;
         for _ in 0..60 {
-            if let Some(v) = sim.step(&mut a, 3_000, 30, 0, 2_000_000) {
+            if let Some(v) = sim.step(&mut a, 1_500, 30, 0, 600_000) {
                 last = Some(v);
             }
         }
-        assert_eq!(last, Some(6_000), "floor 60 %");
+        assert_eq!(last, Some(2_000), "floor 20 %");
         assert!(a.note.contains("积压"));
     }
 

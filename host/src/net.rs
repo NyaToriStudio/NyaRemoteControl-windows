@@ -345,11 +345,19 @@ async fn run_session(
     let (video_tx, video_rx) = mpsc::channel::<crate::ipc_pb::VideoFrame>(4);
     let (cursor_tx, cursor_rx) = mpsc::channel::<pb::CursorMsg>(256);
     let written = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let throttled_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let video_task = tokio::spawn({
-        let (conn, hub, written, controlling, dgram) = (conn.clone(), hub.clone(), written.clone(), controlling.clone(), dgram.clone());
+        let (conn, hub, written, throttled_ms, controlling, dgram) = (
+            conn.clone(),
+            hub.clone(),
+            written.clone(),
+            throttled_ms.clone(),
+            controlling.clone(),
+            dgram.clone(),
+        );
         let multi = neg.has(Feature::MultiStream);
         async move {
-            if let Err(e) = video_writer(conn, video_rx, hub, written, multi, controlling, dgram).await {
+            if let Err(e) = video_writer(conn, video_rx, hub, written, throttled_ms, multi, controlling, dgram).await {
                 tracing::warn!("video writer: {e:#}");
             }
         }
@@ -458,6 +466,7 @@ async fn run_session(
     let outcome: Result<()> = loop {
         tokio::select! {
             _ = abr_tick.tick() => {
+                let waited = throttled_ms.swap(0, std::sync::atomic::Ordering::Relaxed);
                 if let Some(a) = abr.as_mut() {
                     let st = conn.stats();
                     let backlog = backlog_estimate(written.load(std::sync::atomic::Ordering::Relaxed), st.udp_tx.bytes, &mut baseline);
@@ -468,6 +477,7 @@ async fn run_session(
                         sent_packets: st.path.sent_packets,
                         sent_bytes: st.udp_tx.bytes,
                         backlog_bytes: backlog,
+                        throttled_ms: waited,
                     };
                     if let Some(k) = a.update(sample).filter(|_| controlling.load(Ordering::Relaxed)) {
                         tracing::info!("adaptive bitrate -> {k} kbps ({}; rtt {} ms)", a.note, st.path.rtt.as_millis());
@@ -922,15 +932,45 @@ fn choose_transport(d: &DgramState, supported: bool, replay: &Replay, hub: Optio
     }
 }
 
+/// Wait briefly when unsent video buffered inside `quinn` exceeds ~2 frames (`max_wire_backlog`),
+/// so `FrameSent` paces capture against actual UDP wire transmission (`udp_tx.bytes`) rather than
+/// filling a multi-megabyte send buffer with slow-motion animation frames.
+async fn wait_wire_drain(
+    conn: &Connection,
+    total_written: u64,
+    frame_bytes: u64,
+    wire_baseline: &mut i64,
+    throttled_ms: &std::sync::atomic::AtomicU64,
+) {
+    let limit = (frame_bytes.saturating_mul(2)).clamp(96 * 1024, 320 * 1024);
+    if backlog_estimate(total_written, conn.stats().udp_tx.bytes, wire_baseline) <= limit {
+        return;
+    }
+    let t0 = Instant::now();
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(180);
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(4)).await;
+        if backlog_estimate(total_written, conn.stats().udp_tx.bytes, wire_baseline) <= limit {
+            break;
+        }
+    }
+    let waited = t0.elapsed().as_millis() as u64;
+    if waited > 0 {
+        throttled_ms.fetch_add(waited, Ordering::Relaxed);
+    }
+}
+
 /// Writes frames on one uni stream per video stream id, or as datagrams with
-/// FEC; acknowledges each frame to the host once quinn accepted it (flow
-/// control, §6.2). With FEATURE_MULTI_STREAM several streams run at once
+/// FEC; acknowledges each frame to the host once quinn put prior frames on the
+/// wire (flow control, §6.2). With FEATURE_MULTI_STREAM several streams run at once
 /// (one per slot) and the prelude (or the datagram header) names the slot.
+#[allow(clippy::too_many_arguments)]
 async fn video_writer(
     conn: Connection,
     mut rx: mpsc::Receiver<crate::ipc_pb::VideoFrame>,
     hub: Arc<Hub>,
     written: Arc<std::sync::atomic::AtomicU64>,
+    throttled_ms: Arc<std::sync::atomic::AtomicU64>,
     multi: bool,
     controlling: Arc<AtomicBool>,
     dgram: Arc<DgramState>,
@@ -938,6 +978,7 @@ async fn video_writer(
     // slot -> (stream id, QUIC stream)
     let mut open: std::collections::HashMap<u32, (u64, SendStream)> = Default::default();
     let (mut frames, mut bytes, mut since) = (0u64, 0u64, std::time::Instant::now());
+    let mut wire_baseline: i64 = conn.stats().udp_tx.bytes as i64;
     let mut warned = false;
     while let Some(f) = rx.recv().await {
         let slot = if multi { f.slot } else { 0 };
@@ -963,10 +1004,11 @@ async fn video_writer(
                     }
                 }
             }
+            let total = written.fetch_add(len, std::sync::atomic::Ordering::Relaxed) + len;
             if controlling.load(Ordering::Relaxed) {
+                wait_wire_drain(&conn, total, len, &mut wire_baseline, &throttled_ms).await;
                 hub.send(Cmd::FrameSent(FrameSent { frame_id: f.frame_id, stream_id: f.stream_id }));
             }
-            written.fetch_add(len, std::sync::atomic::Ordering::Relaxed);
             frames += 1;
             bytes += len;
             continue;
@@ -992,11 +1034,13 @@ async fn video_writer(
         s.write_all(&len.to_le_bytes()).await?;
         s.write_all(&f.header).await?;
         s.write_all(&f.data).await?;
-        // The host paces itself on the operating client only.
+        let frame_bytes = len as u64 + 4;
+        let total = written.fetch_add(frame_bytes, std::sync::atomic::Ordering::Relaxed) + frame_bytes;
+        // The host paces itself on the operating client's actual wire drain.
         if controlling.load(Ordering::Relaxed) {
+            wait_wire_drain(&conn, total, frame_bytes, &mut wire_baseline, &throttled_ms).await;
             hub.send(Cmd::FrameSent(FrameSent { frame_id: f.frame_id, stream_id: f.stream_id }));
         }
-        written.fetch_add(len as u64 + 4, std::sync::atomic::Ordering::Relaxed);
         frames += 1;
         bytes += len as u64;
         if since.elapsed() >= Duration::from_secs(5) {
