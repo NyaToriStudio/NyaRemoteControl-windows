@@ -147,6 +147,9 @@ impl HostDisplays {
 
     pub fn update(&mut self, setup: Setup) -> Result<()> {
         if setup == self.setup {
+            if setup.block_input && self.blocker.is_none() {
+                self.blocker = Some(InputBlocker::start());
+            }
             return Ok(());
         }
         let restore_physical = self.setup.physical_off && !setup.physical_off;
@@ -270,6 +273,13 @@ impl HostDisplays {
         );
         self.vdd = Some(Vdd { luid, gdi_names, scale_set });
         Ok(())
+    }
+
+    /// Release the local input blocker immediately (e.g. when the client disconnects
+    /// and the virtual display enters its grace period), so the user at the host is
+    /// never locked out of keyboard/mouse.
+    pub fn unblock_input(&mut self) {
+        self.blocker = None;
     }
 
     /// After a display change (hot-plug, Windows restoring a layout): make

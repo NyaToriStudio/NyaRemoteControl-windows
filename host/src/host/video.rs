@@ -23,7 +23,9 @@ pub enum VideoCmd {
     /// Stop one slot's stream.
     Stop(u32),
     /// The client left: stop everything.
-    StopAll,
+    /// When `immediate` is true (clean user disconnect / host kick), release the
+    /// virtual display right away instead of waiting for `VD_GRACE`.
+    StopAll { immediate: bool },
     Keyframe(u32),
     SetMode(pb::StreamMode),
     Caps(pb::ClientCaps),
@@ -182,11 +184,12 @@ pub fn thread(rx: Receiver<VideoCmd>, sink: Sink, input_tx: Sender<InputCmd>, cf
         // --- commands ---
         let running = st.slots.values().any(|x| x.pipe.is_some());
         let next_retry = st.slots.values().filter(|x| x.pipe.is_none()).filter_map(|x| x.retry_at).min();
+        let next_wake = [next_retry, st.vd_release_at].into_iter().flatten().min();
         let first = if running {
             rx.try_recv().ok()
         } else {
-            let wait = match next_retry {
-                Some(at) => at.saturating_duration_since(Instant::now()),
+            let wait = match next_wake {
+                Some(at) => at.saturating_duration_since(Instant::now()).min(Duration::from_secs(1)),
                 None => Duration::from_secs(1),
             };
             match rx.recv_timeout(wait) {
@@ -224,11 +227,11 @@ pub fn thread(rx: Receiver<VideoCmd>, sink: Sink, input_tx: Sender<InputCmd>, cf
                         tracing::info!("stream slot {slot} stopped");
                     }
                     if slot == 0 {
-                        stop_all(&mut st);
+                        stop_all(&mut st, false, &sink, &cfg);
                     }
                     split_bitrate(&mut st);
                 }
-                VideoCmd::StopAll => stop_all(&mut st),
+                VideoCmd::StopAll { immediate } => stop_all(&mut st, immediate, &sink, &cfg),
                 VideoCmd::Keyframe(slot) => {
                     if let Some(p) = st.slots.get_mut(&slot).and_then(|x| x.pipe.as_mut()) {
                         p.request_keyframe();
@@ -374,14 +377,25 @@ pub fn thread(rx: Receiver<VideoCmd>, sink: Sink, input_tx: Sender<InputCmd>, cf
     }
 }
 
-/// The client left: all streams stop; the virtual display outlives it briefly.
-fn stop_all(st: &mut State) {
+/// The client left: all streams stop; on clean disconnect (`immediate == true`)
+/// the virtual display is released right away, otherwise it outlives the client
+/// briefly (`VD_GRACE`) for reconnects/route switches.
+fn stop_all(st: &mut State, immediate: bool, sink: &Sink, cfg: &HostConfig) {
     for (_, mut x) in std::mem::take(&mut st.slots) {
         x.drop_pipe();
     }
     st.bitrate_total = None;
+    if let Some(vd) = st.vd.as_mut() {
+        vd.unblock_input();
+    }
     if st.vd.is_some() {
-        st.vd_release_at = Some(Instant::now() + VD_GRACE);
+        if immediate {
+            st.vd_release_at = None;
+            st.vd = None;
+            refresh_topology(st, sink, cfg);
+        } else {
+            st.vd_release_at = Some(Instant::now() + VD_GRACE);
+        }
     }
 }
 

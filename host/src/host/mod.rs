@@ -148,8 +148,8 @@ pub fn run(mut commands: mpsc::UnboundedReceiver<HostCommand>, events: mpsc::Sen
                 let _ = input_tx.send(input::InputCmd::ReleaseAll);
                 let _ = input_tx.send(input::InputCmd::UnplugPads);
             }
-            Cmd::ClientGone(_) => {
-                let _ = video_tx.send(video::VideoCmd::StopAll);
+            Cmd::ClientGone(g) => {
+                let _ = video_tx.send(video::VideoCmd::StopAll { immediate: g.immediate });
                 let _ = audio_tx.send(false);
                 let _ = input_tx.send(input::InputCmd::ReleaseAll);
                 let _ = input_tx.send(input::InputCmd::UnplugPads);

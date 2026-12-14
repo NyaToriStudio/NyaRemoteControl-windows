@@ -245,7 +245,7 @@ impl Hub {
         !c.subs.is_empty()
     }
 
-    pub fn detach(&self, token: u64) {
+    pub fn detach(&self, token: u64, immediate: bool) {
         self.caps.lock().unwrap().remove(&token);
         let mut c = self.clients.lock().unwrap();
         let before = c.subs.len();
@@ -257,7 +257,7 @@ impl Hub {
             c.controller = None;
             drop(c);
             *self.picture.lock().unwrap() = Picture::default();
-            self.send(Cmd::ClientGone(Default::default()));
+            self.send(Cmd::ClientGone(crate::ipc_pb::ClientGone { immediate }));
             return;
         }
         if c.controller == Some(token) {
@@ -395,7 +395,7 @@ mod tests {
         let a = hub.attach("a", "fa", true);
         hub.set_caps(a.token, pb::ClientCaps::default());
         assert_eq!(hub.caps_count(), 1);
-        hub.detach(a.token);
+        hub.detach(a.token, false);
         assert_eq!(hub.caps_count(), 0);
     }
 
@@ -419,10 +419,10 @@ mod tests {
         assert!(matches!(cmds.try_recv().unwrap().cmd, Some(Cmd::ControllerChanged(_))));
 
         // B leaves: A operates again; the last one leaving ends it all.
-        hub.detach(b.token);
+        hub.detach(b.token, false);
         assert!(role(&a).controlling && role(&a).viewers.is_empty());
         assert!(matches!(cmds.try_recv().unwrap().cmd, Some(Cmd::ControllerChanged(_))));
-        hub.detach(a.token);
+        hub.detach(a.token, false);
         assert!(matches!(cmds.try_recv().unwrap().cmd, Some(Cmd::ClientGone(_))));
     }
 
@@ -450,7 +450,7 @@ mod tests {
         assert!(role(&a2).controlling && !role(&b).controlling, "A keeps operating");
         assert_eq!(role(&b).viewers, vec!["B".to_string()]);
         // The old session ending later changes nothing.
-        hub.detach(a.token);
+        hub.detach(a.token, false);
         assert!(role(&a2).controlling);
         assert!(cmds.try_recv().is_err());
         // A watcher reconnecting stays a watcher.

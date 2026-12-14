@@ -190,8 +190,8 @@ async fn handle(conn: Connection, path_kind: nya_transport::PathKind, state: &St
         },
     );
     state.event(Kind::Connected, format!("{} 已连接（{remote}）", hello.client_name));
-    let result = run_session(&conn, &path_kind, send, recv, hub, att, &neg, state, &hello.client_name).await;
-    hub.detach(token);
+    let (result, clean_disconnect) = run_session(&conn, &path_kind, send, recv, hub, att, &neg, state, &hello.client_name).await;
+    hub.detach(token, clean_disconnect);
     state.session_ended(token);
     let why = match &result {
         Ok(()) => "客户端断开".to_owned(),
@@ -300,7 +300,7 @@ async fn run_session(
     neg: &Negotiated,
     state: &State,
     client_name: &str,
-) -> Result<()> {
+) -> (Result<()>, bool) {
     // Control writer task.
     let (ctl_tx, mut ctl_rx) = mpsc::channel::<pb::ControlMsg>(64);
     let mut ctl_send = send;
@@ -463,6 +463,7 @@ async fn run_session(
     // udp_tx bytes not caused by video (handshake, control, audio, overhead)
     let mut baseline: i64 = conn.stats().udp_tx.bytes as i64;
 
+    let mut clean_disconnect = false;
     let outcome: Result<()> = loop {
         tokio::select! {
             _ = abr_tick.tick() => {
@@ -660,6 +661,7 @@ async fn run_session(
                     }
                     Some(Msg::Bye(b)) => {
                         tracing::info!("client said bye: {}", b.reason);
+                        clean_disconnect = true;
                         break Ok(());
                     }
                     Some(other) => tracing::debug!("ignoring control message {other:?}"),
@@ -853,11 +855,20 @@ async fn run_session(
                 let reason = att.kicked.reason();
                 let _ = ctl_tx.send(ctl(Msg::Bye(pb::Bye { reason: reason.clone() }))).await;
                 tokio::time::sleep(Duration::from_millis(100)).await;
+                clean_disconnect = true;
                 break Err(anyhow!("{reason}"));
             }
             e = conn.closed() => break Err(anyhow!("connection closed: {e}")),
         }
     };
+
+    if !clean_disconnect {
+        if let Some(quinn::ConnectionError::ApplicationClosed(ac)) = conn.close_reason() {
+            if ac.reason.as_ref() == b"bye" {
+                clean_disconnect = true;
+            }
+        }
+    }
 
     // Give attached USB devices back to the client, take its folders off the host.
     let _ = timeout(Duration::from_secs(8), async { usb.lock().await.detach_all().await }).await;
@@ -879,7 +890,7 @@ async fn run_session(
     cursor_task.abort();
     input_task.abort();
     let _ = timeout(Duration::from_millis(200), writer).await;
-    outcome
+    (outcome, clean_disconnect)
 }
 
 /// Video bytes handed to QUIC but not yet on the wire: `written` (video

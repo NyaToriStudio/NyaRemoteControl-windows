@@ -68,7 +68,11 @@ message FrameSent {
   uint64 frame_id = 1;
   uint64 stream_id = 2;   // which pipeline (several run at once)
 }
-message ClientGone {}
+message ClientGone {
+  // True when the client disconnected cleanly (or was kicked by the host),
+  // so the virtual display can be released immediately without the grace period.
+  bool immediate = 1;
+}
 message Shutdown {}
 message SetAudio { bool enabled = 1; }
 
