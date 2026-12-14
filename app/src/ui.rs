@@ -37,6 +37,7 @@ pub enum Action {
     SetTransport(crate::net::Transport),
     SetRoute(String, String),
     OpenFolder(std::path::PathBuf),
+    SetHideHandle(bool),
 }
 
 /// The settings key of a policy (inverse of `parse_policy`).
@@ -228,7 +229,7 @@ pub enum ExtraAction {
 /// Opens and hides like the main bar.
 pub fn extra_overlay(ctx: &egui::Context, title: &str, status: &str, fullscreen: bool) -> ExtraAction {
     let mut action = ExtraAction::None;
-    auto_hide_bar(ctx, "extra-toolbar", false, title, |ui, _| {
+    auto_hide_bar(ctx, "extra-toolbar", false, false, title, |ui, _| {
         ui.horizontal(|ui| {
             ui.add_space(8.0);
             ui.label(RichText::new(title).strong().color(Color32::WHITE));
@@ -398,7 +399,7 @@ fn mic_toggle(ui: &mut egui::Ui, s: &Session, actions: &mut Vec<Action>) {
 
 /// Less frequent session controls. `compact`: the bar left out the mouse
 /// lock and microphone switches (narrow window), so they are here.
-fn more_menu(ui: &mut egui::Ui, s: &Session, compact: bool, actions: &mut Vec<Action>) {
+fn more_menu(ui: &mut egui::Ui, s: &Session, compact: bool, hide_handle: bool, actions: &mut Vec<Action>) {
     ui.set_min_width(230.0);
     ui.add_enabled_ui(!s.watching(), |ui| {
         if compact {
@@ -433,7 +434,15 @@ fn more_menu(ui: &mut egui::Ui, s: &Session, compact: bool, actions: &mut Vec<Ac
     if ui.toggle_value(&mut stats, "统计信息").on_hover_text("Ctrl+Alt+Shift+S").changed() {
         actions.push(Action::Hotkey(Hotkey::ToggleStats));
     }
-    ui.label(RichText::new("Ctrl+Alt+Shift+T 让工具条一直显示").small().color(DIM));
+    let mut hide = hide_handle;
+    if ui
+        .toggle_value(&mut hide, "隐藏顶部把手")
+        .on_hover_text("收起后不显示顶部小拉手（画面完全无遮挡），按 Ctrl+Alt+Shift+T 呼出工具条")
+        .changed()
+    {
+        actions.push(Action::SetHideHandle(hide));
+    }
+    ui.label(RichText::new("Ctrl+Alt+Shift+T 呼出 / 固定工具条").small().color(DIM));
 }
 
 /// How long the pointer has to rest on the handle before the bar opens.
@@ -461,7 +470,7 @@ struct BarState {
 /// dragged sideways out of the way; the bar opens where the handle is.
 /// `contents` draws the bar and sets its `bool` when a menu of the bar is
 /// open. `id` keeps separate bars apart.
-pub fn auto_hide_bar(ctx: &egui::Context, id: &str, pinned: bool, tab: &str, contents: impl FnOnce(&mut egui::Ui, &mut bool)) {
+pub fn auto_hide_bar(ctx: &egui::Context, id: &str, pinned: bool, hide_handle: bool, tab: &str, contents: impl FnOnce(&mut egui::Ui, &mut bool)) {
     let state_id = egui::Id::new((id, "state"));
     let mut st: BarState = ctx.data(|d| d.get_temp(state_id)).unwrap_or_default();
     let now = ctx.input(|i| i.time);
@@ -478,6 +487,13 @@ pub fn auto_hide_bar(ctx: &egui::Context, id: &str, pinned: bool, tab: &str, con
     st.offset_x = st.offset_x.clamp(-(half - 60.0).max(0.0), (half - 60.0).max(0.0));
 
     if !show_bar {
+        if hide_handle {
+            st.shown = None;
+            st.menu_open = false;
+            st.hover_since = None;
+            ctx.data_mut(|d| d.insert_temp(state_id, st));
+            return;
+        }
         let r = egui::Area::new(egui::Id::new((id, "handle")))
             .anchor(Align2::CENTER_TOP, [st.offset_x, 0.0])
             .order(egui::Order::Foreground)
@@ -590,6 +606,7 @@ pub fn session_overlay(
     ctx: &egui::Context,
     s: &mut Session,
     toolbar_open: bool,
+    hide_handle: bool,
     fullscreen: bool,
     hovering_file: bool,
     actions: &mut Vec<Action>,
@@ -603,6 +620,7 @@ pub fn session_overlay(
         ctx,
         "toolbar",
         toolbar_open,
+        hide_handle,
         &label,
         |ui, menu_open| {
             // Narrow window: the mouse lock and microphone go into "⋯".
@@ -667,7 +685,7 @@ pub fn session_overlay(
                 });
                 let r = ui.menu_button("⋯", |ui| {
                     *menu_open = true;
-                    more_menu(ui, s, compact, actions)
+                    more_menu(ui, s, compact, hide_handle, actions)
                 });
                 r.response.on_hover_text("发送文件、Ctrl+Alt+Del、USB、统计信息");
                 bar_separator(ui);
@@ -955,7 +973,7 @@ mod bar_tests {
             self.bar.set(false);
             self.menu.set(false);
             let _ = self.ctx.run(input, |ctx| {
-                auto_hide_bar(ctx, "toolbar", false, "host", |ui, menu_open| {
+                auto_hide_bar(ctx, "toolbar", false, false, "host", |ui, menu_open| {
                     self.bar.set(true);
                     ui.horizontal(|ui| {
                         self.label.set(Some(ui.label("host").rect));
@@ -1144,6 +1162,33 @@ mod bar_tests {
         s.wait(0.5);
         assert!(s.bar.get());
         assert!(s.button.get().unwrap().center().x < 400.0);
+    }
+
+    #[test]
+    fn hidden_handle_draws_nothing_until_pinned() {
+        let ctx = egui::Context::default();
+        let mut drawn = false;
+        let run = |pinned: bool, pos: egui::Pos2, t: f64, drawn: &mut bool| {
+            *drawn = false;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+                time: Some(t),
+                events: vec![egui::Event::PointerMoved(pos)],
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                auto_hide_bar(ctx, "toolbar-hidden", pinned, true, "host", |ui, _| {
+                    *drawn = true;
+                    ui.label("host");
+                });
+            });
+        };
+        run(false, HANDLE, 0.0, &mut drawn);
+        run(false, HANDLE, 0.5, &mut drawn);
+        assert!(!drawn, "hidden handle must not open on hover");
+        assert!(!ctx.wants_pointer_input(), "hidden handle must not consume pointer input");
+        run(true, egui::pos2(500.0, 300.0), 0.6, &mut drawn);
+        assert!(drawn, "pinned shortcut still opens the bar when handle is hidden");
     }
 }
 

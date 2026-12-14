@@ -1046,6 +1046,12 @@ impl App {
                 Action::OpenFolder(p) => {
                     let _ = std::process::Command::new("explorer").arg(p).spawn();
                 }
+                Action::SetHideHandle(hide) => {
+                    self.remember(|d| d.hide_toolbar_handle = hide);
+                    if hide {
+                        self.toolbar_open = false;
+                    }
+                }
             }
         }
     }
@@ -1059,11 +1065,12 @@ impl App {
         }
         let Some(mut gui) = self.gui.take() else { return };
         let mut actions = Vec::new();
-        let (toolbar_open, fullscreen, hovering_file) = (self.toolbar_open, self.fullscreen, self.hovering_file);
+        let (toolbar_open, hide_handle, fullscreen, hovering_file) =
+            (self.toolbar_open, self.sd.hide_toolbar_handle, self.fullscreen, self.hovering_file);
         let session = &mut self.session;
         let frame = gui.run(&window, |ctx| {
             if let Some(s) = session.as_mut() {
-                ui::session_overlay(ctx, s, toolbar_open, fullscreen, hovering_file, &mut actions)
+                ui::session_overlay(ctx, s, toolbar_open, hide_handle, fullscreen, hovering_file, &mut actions)
             }
         });
         let over_ui = gui.ctx.is_pointer_over_area() || gui.ctx.is_using_pointer();

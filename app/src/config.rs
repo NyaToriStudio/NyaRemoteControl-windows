@@ -96,6 +96,8 @@ pub struct Defaults {
     pub route_mode: String,
     /// Preferred relay server address ("" = auto / lowest RTT).
     pub preferred_relay: String,
+    /// Hide the collapsed top handle completely (open the toolbar with Ctrl+Alt+Shift+T).
+    pub hide_toolbar_handle: bool,
 }
 
 /// One folder shared with the host.
@@ -167,6 +169,7 @@ impl Default for Defaults {
             transport: "auto".into(),
             route_mode: "auto".into(),
             preferred_relay: String::new(),
+            hide_toolbar_handle: false,
         }
     }
 }
