@@ -89,6 +89,7 @@ fn run(rx: Receiver<AudioPacket>, stats: Arc<Shared>) {
         if jb.pull(now_us(), target - queued, queued, &mut chunk) == 0 {
             continue;
         }
+        nya_media::jitter::soft_limit_slice(&mut chunk);
         // The device buffer is larger than the target, so this all fits.
         if r.write(&chunk).is_err() {
             renderer = None;

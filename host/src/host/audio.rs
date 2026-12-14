@@ -73,7 +73,7 @@ pub fn thread(rx: Receiver<bool>, sink: Sink) {
             }
         }
         if encoder.is_none() {
-            match OpusEncoder::new(128_000) {
+            match OpusEncoder::new(192_000) {
                 Ok(e) => encoder = Some(e),
                 Err(e) => {
                     tracing::error!("opus encoder: {e:#}");
