@@ -281,17 +281,15 @@ impl App {
                     let fs = std::mem::replace(&mut self.fullscreen, false);
 
                     self.next_conn += 1;
-                    let mut fresh = Conn {
-                        id: self.next_conn,
-                        tabbed: true,
-                        window: win,
-                        renderer: ren,
-                        gui,
-                        adapter_luid: luid,
-                        focused: foc,
-                        fullscreen: fs,
-                        ..Conn::default()
-                    };
+                    let mut fresh = Conn::default();
+                    fresh.id = self.next_conn;
+                    fresh.tabbed = true;
+                    fresh.window = win;
+                    fresh.renderer = ren;
+                    fresh.gui = gui;
+                    fresh.adapter_luid = luid;
+                    fresh.focused = foc;
+                    fresh.fullscreen = fs;
                     self.swap_conn(&mut fresh);
                     self.others.push(fresh);
                     return true;
