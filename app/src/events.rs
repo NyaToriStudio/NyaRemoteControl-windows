@@ -55,6 +55,8 @@ pub enum Hotkey {
     ToggleFullscreen,
     CtrlAltDel,
     ToggleToolbar,
+    ShowLauncher,
+    NextTab,
     Display(u8),
     Quit,
 }

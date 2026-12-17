@@ -273,6 +273,9 @@ fn hotkey_for(vk: u32) -> Option<Hotkey> {
         0x52 => Hotkey::ToggleRelative,   // R
         0x46 => Hotkey::ToggleFullscreen, // F
         0x44 => Hotkey::CtrlAltDel,       // D
+        0x54 => Hotkey::ToggleToolbar,    // T
+        0x48 => Hotkey::ShowLauncher,     // H
+        0x09 => Hotkey::NextTab,          // Tab
         0x58 => Hotkey::Quit,             // X
         0x31..=0x39 => Hotkey::Display((vk - 0x30) as u8),
         _ => return None,

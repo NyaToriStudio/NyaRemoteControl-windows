@@ -231,6 +231,9 @@ pub struct ClientConfig {
     /// Closing the launcher keeps the program in the tray (else it quits).
     #[serde(default = "yes")]
     pub close_to_tray: bool,
+    /// Open multiple simultaneous remote sessions merged into tabs in one window.
+    #[serde(default)]
+    pub tabbed_sessions: bool,
     /// Configured P2P hole-punching / relay servers.
     #[serde(default)]
     pub relays: Vec<nya_transport::RelayNodeConfig>,
@@ -250,6 +253,7 @@ impl Default for ClientConfig {
             client_name: String::new(),
             check_updates: true,
             close_to_tray: true,
+            tabbed_sessions: false,
             relays: Vec::new(),
             discovery_key: String::new(),
             defaults: Defaults::default(),

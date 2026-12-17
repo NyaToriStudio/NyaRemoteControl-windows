@@ -5,6 +5,8 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError};
@@ -61,7 +63,8 @@ fn hash(b: &[u8]) -> u64 {
 }
 
 /// `files`: the host takes part in copying files (FEATURE_CLIPBOARD_FILES).
-pub fn spawn(remote: Receiver<ClipIn>, net: UnboundedSender<NetCmd>, files: bool) {
+/// `active`: only the currently focused session pushes local clipboard changes to its host.
+pub fn spawn(remote: Receiver<ClipIn>, net: UnboundedSender<NetCmd>, files: bool, active: Arc<AtomicBool>) {
     std::thread::Builder::new()
         .name("nya-clipboard".into())
         .spawn(move || {
@@ -98,6 +101,9 @@ pub fn spawn(remote: Receiver<ClipIn>, net: UnboundedSender<NetCmd>, files: bool
                 };
                 if applied {
                     last_seq = clipboard::sequence_number();
+                }
+                if !active.load(Ordering::Relaxed) {
+                    continue;
                 }
                 let seq = clipboard::sequence_number();
                 // Reading again copied files the clipboard was too busy for.

@@ -9,8 +9,20 @@ use crate::events::Hotkey;
 use crate::input;
 use crate::session::{Session, TransferState};
 
+#[derive(Debug, Clone)]
+pub struct TabItem {
+    pub id: u64,
+    pub label: String,
+    pub active: bool,
+}
+
 pub enum Action {
     Hotkey(Hotkey),
+    ShowLauncher,
+    SelectTab(u64),
+    CloseTab(u64),
+    DetachTab(u64),
+    MergeAllToTabs,
     SetGameMode(bool),
     SelectDisplay(u32),
     /// Show this host display in an extra window.
@@ -399,8 +411,35 @@ fn mic_toggle(ui: &mut egui::Ui, s: &Session, actions: &mut Vec<Action>) {
 
 /// Less frequent session controls. `compact`: the bar left out the mouse
 /// lock and microphone switches (narrow window), so they are here.
-fn more_menu(ui: &mut egui::Ui, s: &Session, compact: bool, hide_handle: bool, actions: &mut Vec<Action>) {
+fn more_menu(
+    ui: &mut egui::Ui,
+    s: &Session,
+    tabs: &[TabItem],
+    can_merge_windows: bool,
+    compact: bool,
+    hide_handle: bool,
+    actions: &mut Vec<Action>,
+) {
     ui.set_min_width(230.0);
+    if ui.button("打开主界面").on_hover_text("显示设备列表与设置窗口（Ctrl+Alt+Shift+H）").clicked() {
+        actions.push(Action::ShowLauncher);
+        ui.close_menu();
+    }
+    if tabs.len() >= 2 {
+        if let Some(active) = tabs.iter().find(|t| t.active) {
+            if ui.button("将当前标签拆分为独立窗口").clicked() {
+                actions.push(Action::DetachTab(active.id));
+                ui.close_menu();
+            }
+        }
+        ui.label(RichText::new("Ctrl+Alt+Shift+Tab 切换标签页").small().color(DIM));
+    } else if can_merge_windows {
+        if ui.button("合并所有远程窗口为标签页").clicked() {
+            actions.push(Action::MergeAllToTabs);
+            ui.close_menu();
+        }
+    }
+    ui.separator();
     ui.add_enabled_ui(!s.watching(), |ui| {
         if compact {
             mouse_lock_toggle(ui, s, actions);
@@ -605,100 +644,166 @@ fn watching_bar(ctx: &egui::Context, s: &Session, actions: &mut Vec<Action>) {
 pub fn session_overlay(
     ctx: &egui::Context,
     s: &mut Session,
+    tabs: &[TabItem],
+    can_merge_windows: bool,
     toolbar_open: bool,
     hide_handle: bool,
     fullscreen: bool,
     hovering_file: bool,
     actions: &mut Vec<Action>,
 ) {
-    let label = if s.path_short.is_empty() {
-        s.label.clone()
+    let tab_pos = if tabs.len() >= 2 {
+        tabs.iter()
+            .position(|t| t.active)
+            .map(|i| format!(" ({}/{})", i + 1, tabs.len()))
+            .unwrap_or_default()
     } else {
-        format!("{} · {}", s.label, s.path_short)
+        String::new()
     };
+    let label = if s.path_short.is_empty() {
+        format!("{}{tab_pos}", s.label)
+    } else {
+        format!("{}{tab_pos} · {}", s.label, s.path_short)
+    };
+    let show_windowed_tabs = tabs.len() >= 2 && !fullscreen;
     auto_hide_bar(
         ctx,
         "toolbar",
-        toolbar_open,
+        toolbar_open || (show_windowed_tabs && !hide_handle),
         hide_handle,
         &label,
         |ui, menu_open| {
             // Narrow window: the mouse lock and microphone go into "⋯".
-            let compact = ui.ctx().screen_rect().width() < 760.0;
+            let compact = ui.ctx().screen_rect().width() < 820.0;
             let watching = s.watching();
-            ui.horizontal(|ui| {
-                // Who and how well: host name, latency (click: statistics), viewers.
-                ui.add_space(8.0);
-                let latency = s.summary.latency_ms;
-                let color = if latency > 0.0 { latency_color(latency) } else { DIM };
-                let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 3.5, color);
-                // Name and latency as one text: one baseline.
-                let mut job = egui::text::LayoutJob::default();
-                let style = ui.style().clone();
-                RichText::new(&s.label).strong().color(Color32::WHITE).append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::BOTTOM);
-                if !s.path_short.is_empty() {
-                    RichText::new(format!(" · {}", s.path_short)).small().color(DIM).append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::BOTTOM);
+            ui.vertical(|ui| {
+                if tabs.len() >= 2 {
+                    ui.horizontal(|ui| {
+                        ui.add_space(6.0);
+                        for t in tabs {
+                            let bg = if t.active {
+                                Color32::from_white_alpha(34)
+                            } else {
+                                Color32::TRANSPARENT
+                            };
+                            egui::Frame::NONE
+                                .fill(bg)
+                                .corner_radius(7)
+                                .inner_margin(egui::Margin::symmetric(6, 2))
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                    let text = if t.active {
+                                        RichText::new(&t.label).strong().color(Color32::WHITE)
+                                    } else {
+                                        RichText::new(&t.label).color(DIM)
+                                    };
+                                    if ui
+                                        .add(egui::Button::new(text).frame(false))
+                                        .on_hover_text("点击切换到此远程设备（Ctrl+Alt+Shift+Tab 循环切换）")
+                                        .clicked()
+                                        && !t.active
+                                    {
+                                        actions.push(Action::SelectTab(t.id));
+                                    }
+                                    if ui
+                                        .add(egui::Button::new(RichText::new("×").small().color(DIM)).frame(false))
+                                        .on_hover_text(format!("断开 {}", t.label))
+                                        .clicked()
+                                    {
+                                        actions.push(Action::CloseTab(t.id));
+                                    }
+                                });
+                        }
+                        if let Some(active) = tabs.iter().find(|t| t.active) {
+                            bar_separator(ui);
+                            if ui
+                                .button(RichText::new("独立窗口").small().color(DIM))
+                                .on_hover_text("将当前标签拆分为独立窗口")
+                                .clicked()
+                            {
+                                actions.push(Action::DetachTab(active.id));
+                            }
+                        }
+                        ui.add_space(4.0);
+                    });
+                    ui.separator();
                 }
-                if latency > 0.0 {
-                    RichText::new(format!("  {latency:.0} ms")).small().color(color).append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::BOTTOM);
-                }
-                let r = ui.scope(|ui| {
-                    ui.spacing_mut().button_padding.x = 4.0;
-                    ui.add(egui::Button::new(job).frame(false))
-                });
-                let hint = if latency > 0.0 { "端到端延迟。点击显示 / 隐藏统计信息（Ctrl+Alt+Shift+S）" } else { "点击显示 / 隐藏统计信息（Ctrl+Alt+Shift+S）" };
-                if r.inner.on_hover_text(hint).clicked() {
-                    actions.push(Action::Hotkey(Hotkey::ToggleStats));
-                }
-                if let Some(r) = s.role.as_ref().filter(|r| r.controlling && !r.viewers.is_empty()) {
-                    ui.label(RichText::new(format!("· {} 人观看", r.viewers.len())).small().color(DIM))
-                        .on_hover_text(format!("正在观看：{}", r.viewers.join("、")));
-                }
-                bar_separator(ui);
 
-                // The picture: which host display, and how it is streamed.
-                // egui 0.31 returns a menu's contents only on the frame it closes, so
-                // the menu itself reports that it is open.
-                let r = ui.menu_button(format!("{} ▾", display_title(s)), |ui| {
-                    *menu_open = true;
-                    displays_menu(ui, s, actions)
-                });
-                r.response.on_hover_text("被控端的显示器、虚拟显示器和隐私屏");
-                let r = ui.menu_button(format!("{} ▾", if s.game { "游戏" } else { "办公" }), |ui| {
-                    *menu_open = true;
-                    mode_menu(ui, s, actions)
-                });
-                r.response.on_hover_text("画面模式（办公 / 游戏）和网络变差时的策略");
-                bar_separator(ui);
-
-                // Input and devices sent to the host (only for the operator).
-                ui.add_enabled_ui(!watching, |ui| {
-                    let mut grab = input::grabbed();
-                    if ui.toggle_value(&mut grab, "键盘").on_hover_text("捕获键盘：Win 键等组合键发给被控端，Ctrl+Alt+Shift+Q").changed() {
-                        actions.push(Action::SetGrab(grab));
+                ui.horizontal(|ui| {
+                    // Who and how well: host name, latency (click: statistics), viewers.
+                    ui.add_space(8.0);
+                    let latency = s.summary.latency_ms;
+                    let color = if latency > 0.0 { latency_color(latency) } else { DIM };
+                    let (dot, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                    ui.painter().circle_filled(dot.center(), 3.5, color);
+                    // Name and latency as one text: one baseline.
+                    let mut job = egui::text::LayoutJob::default();
+                    let style = ui.style().clone();
+                    RichText::new(&s.label).strong().color(Color32::WHITE).append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::BOTTOM);
+                    if !s.path_short.is_empty() {
+                        RichText::new(format!(" · {}", s.path_short)).small().color(DIM).append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::BOTTOM);
                     }
-                    if !compact {
-                        mouse_lock_toggle(ui, s, actions);
-                        mic_toggle(ui, s, actions);
+                    if latency > 0.0 {
+                        RichText::new(format!("  {latency:.0} ms")).small().color(color).append_to(&mut job, &style, egui::FontSelection::Default, egui::Align::BOTTOM);
                     }
-                });
-                let r = ui.menu_button("⋯", |ui| {
-                    *menu_open = true;
-                    more_menu(ui, s, compact, hide_handle, actions)
-                });
-                r.response.on_hover_text("发送文件、Ctrl+Alt+Del、USB、统计信息");
-                bar_separator(ui);
+                    let r = ui.scope(|ui| {
+                        ui.spacing_mut().button_padding.x = 4.0;
+                        ui.add(egui::Button::new(job).frame(false))
+                    });
+                    let hint = if latency > 0.0 { "端到端延迟。点击显示 / 隐藏统计信息（Ctrl+Alt+Shift+S）" } else { "点击显示 / 隐藏统计信息（Ctrl+Alt+Shift+S）" };
+                    if r.inner.on_hover_text(hint).clicked() {
+                        actions.push(Action::Hotkey(Hotkey::ToggleStats));
+                    }
+                    if let Some(r) = s.role.as_ref().filter(|r| r.controlling && !r.viewers.is_empty()) {
+                        ui.label(RichText::new(format!("· {} 人观看", r.viewers.len())).small().color(DIM))
+                            .on_hover_text(format!("正在观看：{}", r.viewers.join("、")));
+                    }
+                    bar_separator(ui);
 
-                // The window and the connection.
-                let mut fs = fullscreen;
-                if ui.toggle_value(&mut fs, "全屏").on_hover_text("Ctrl+Alt+Shift+F").changed() {
-                    actions.push(Action::Hotkey(Hotkey::ToggleFullscreen));
-                }
-                if ui.button(RichText::new("断开").color(DANGER)).on_hover_text("Ctrl+Alt+Shift+X").clicked() {
-                    actions.push(Action::Disconnect);
-                }
-                ui.add_space(4.0);
+                    // The picture: which host display, and how it is streamed.
+                    let r = ui.menu_button(format!("{} ▾", display_title(s)), |ui| {
+                        *menu_open = true;
+                        displays_menu(ui, s, actions)
+                    });
+                    r.response.on_hover_text("被控端的显示器、虚拟显示器和隐私屏");
+                    let r = ui.menu_button(format!("{} ▾", if s.game { "游戏" } else { "办公" }), |ui| {
+                        *menu_open = true;
+                        mode_menu(ui, s, actions)
+                    });
+                    r.response.on_hover_text("画面模式（办公 / 游戏）和网络变差时的策略");
+                    bar_separator(ui);
+
+                    // Input and devices sent to the host (only for the operator).
+                    ui.add_enabled_ui(!watching, |ui| {
+                        let mut grab = input::grabbed();
+                        if ui.toggle_value(&mut grab, "键盘").on_hover_text("捕获键盘：Win 键等组合键发给被控端，Ctrl+Alt+Shift+Q").changed() {
+                            actions.push(Action::SetGrab(grab));
+                        }
+                        if !compact {
+                            mouse_lock_toggle(ui, s, actions);
+                            mic_toggle(ui, s, actions);
+                        }
+                    });
+                    let r = ui.menu_button("⋯", |ui| {
+                        *menu_open = true;
+                        more_menu(ui, s, tabs, can_merge_windows, compact, hide_handle, actions)
+                    });
+                    r.response.on_hover_text("主界面、发送文件、Ctrl+Alt+Del、USB、统计信息");
+                    bar_separator(ui);
+
+                    // The window and the connection.
+                    if ui.button("主界面").on_hover_text("打开 NyaRemoteControl 主界面（Ctrl+Alt+Shift+H）").clicked() {
+                        actions.push(Action::ShowLauncher);
+                    }
+                    let mut fs = fullscreen;
+                    if ui.toggle_value(&mut fs, "全屏").on_hover_text("Ctrl+Alt+Shift+F").changed() {
+                        actions.push(Action::Hotkey(Hotkey::ToggleFullscreen));
+                    }
+                    if ui.button(RichText::new("断开").color(DANGER)).on_hover_text("Ctrl+Alt+Shift+X").clicked() {
+                        actions.push(Action::Disconnect);
+                    }
+                    ui.add_space(4.0);
+                });
             });
         },
     );

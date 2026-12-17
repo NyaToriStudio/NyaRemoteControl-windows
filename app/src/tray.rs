@@ -6,7 +6,9 @@
 //! runs only brings the running one to the front (with a clicked pairing
 //! link: hands it the link, through a file next to the settings).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
@@ -20,28 +22,70 @@ use crate::events::{Ui, UiEvent};
 #[derive(Debug, Clone, Copy)]
 pub enum TrayAction {
     Open,
+    FocusConn(u64),
+    DisconnectConn(u64),
+    DisconnectAll,
     Quit,
 }
 
 pub struct Tray {
-    _icon: TrayIcon,
+    icon: TrayIcon,
+    actions: Arc<Mutex<HashMap<MenuId, TrayAction>>>,
+}
+
+fn build_tray_menu(
+    sessions: &[(u64, String)],
+    actions: &Mutex<HashMap<MenuId, TrayAction>>,
+) -> Menu {
+    let menu = Menu::new();
+    let mut map = HashMap::new();
+
+    let open = MenuItem::new("打开主界面 (NyaRemoteControl)", true, None);
+    map.insert(open.id().clone(), TrayAction::Open);
+    let _ = menu.append_items(&[&open]);
+
+    if !sessions.is_empty() {
+        let sep = PredefinedMenuItem::separator();
+        let hdr = MenuItem::new(format!("正在连接的远程设备（{} 台）", sessions.len()), false, None);
+        let _ = menu.append_items(&[&sep, &hdr]);
+
+        for (cid, label) in sessions {
+            let focus_item = MenuItem::new(format!("切换到：{label}"), true, None);
+            map.insert(focus_item.id().clone(), TrayAction::FocusConn(*cid));
+            let disc_item = MenuItem::new(format!("   断开：{label}"), true, None);
+            map.insert(disc_item.id().clone(), TrayAction::DisconnectConn(*cid));
+            let _ = menu.append_items(&[&focus_item, &disc_item]);
+        }
+
+        if sessions.len() >= 2 {
+            let sep2 = PredefinedMenuItem::separator();
+            let disc_all = MenuItem::new("断开全部远程连接", true, None);
+            map.insert(disc_all.id().clone(), TrayAction::DisconnectAll);
+            let _ = menu.append_items(&[&sep2, &disc_all]);
+        }
+    }
+
+    let sep_end = PredefinedMenuItem::separator();
+    let quit = MenuItem::new("退出", true, None);
+    map.insert(quit.id().clone(), TrayAction::Quit);
+    if let Err(e) = menu.append_items(&[&sep_end, &quit]) {
+        tracing::warn!("tray menu: {e}");
+    }
+
+    *actions.lock().unwrap() = map;
+    menu
 }
 
 /// Put the icon in the tray; its clicks arrive as `UiEvent::Tray`.
 pub fn create(ui: Ui) -> Option<Tray> {
-    let open = MenuItem::new("打开 NyaRemoteControl", true, None);
-    let quit = MenuItem::new("退出", true, None);
-    let menu = Menu::new();
-    if let Err(e) = menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit]) {
-        tracing::warn!("tray menu: {e}");
-    }
-    let (open_id, quit_id): (MenuId, MenuId) = (open.id().clone(), quit.id().clone());
+    let actions: Arc<Mutex<HashMap<MenuId, TrayAction>>> = Arc::new(Mutex::new(HashMap::new()));
+    let menu = build_tray_menu(&[], &actions);
+    let actions_for_handler = actions.clone();
     let menu_ui = ui.clone();
     MenuEvent::set_event_handler(Some(move |e: MenuEvent| {
-        if e.id == open_id {
-            menu_ui.send(UiEvent::Tray(TrayAction::Open));
-        } else if e.id == quit_id {
-            menu_ui.send(UiEvent::Tray(TrayAction::Quit));
+        let act = actions_for_handler.lock().unwrap().get(&e.id).copied();
+        if let Some(a) = act {
+            menu_ui.send(UiEvent::Tray(a));
         }
     }));
     TrayIconEvent::set_event_handler(Some(move |e: TrayIconEvent| {
@@ -60,11 +104,19 @@ pub fn create(ui: Ui) -> Option<Tray> {
         b = b.with_icon(i);
     }
     match b.build() {
-        Ok(icon) => Some(Tray { _icon: icon }),
+        Ok(icon) => Some(Tray { icon, actions }),
         Err(e) => {
             tracing::warn!("tray icon: {e}");
             None
         }
+    }
+}
+
+impl Tray {
+    /// Refresh the tray context menu with the currently active remote sessions.
+    pub fn update_sessions(&self, sessions: &[(u64, String)]) {
+        let menu = build_tray_menu(sessions, &self.actions);
+        self.icon.set_menu(Some(Box::new(menu)));
     }
 }
 

@@ -51,6 +51,7 @@ struct HostJs<'a> {
     fingerprint_short: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     online: Option<bool>,
+    connected: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -76,7 +77,7 @@ impl App {
     }
 
     /// Show the session window (session started) or hide it and bring the
-    /// launcher back (session ended).
+    /// launcher back when no other remote sessions remain open.
     pub(super) fn show_session_window(&self, on: bool) {
         if let Some(win) = &self.window {
             win.set_visible(on);
@@ -84,7 +85,7 @@ impl App {
                 win.focus_window();
             }
         }
-        if !on {
+        if !on && !self.any_session() {
             if let Some(l) = &self.launcher {
                 l.set_visible(true);
                 l.set_minimized(false);
@@ -139,6 +140,7 @@ impl App {
 
     pub(super) fn web_state(&self) -> Value {
         let (has_presence, ref rep) = self.discovery;
+        let active = self.active_session_summaries();
         let online_set: std::collections::HashSet<String> = rep
             .online_fingerprints
             .iter()
@@ -162,6 +164,10 @@ impl App {
                 } else {
                     None
                 };
+                let connected = active.iter().any(|(_, _, host_addr, _)| {
+                    host_addr.eq_ignore_ascii_case(&h.address)
+                        || (!h.last_direct_addr.is_empty() && host_addr.eq_ignore_ascii_case(&h.last_direct_addr))
+                });
                 HostJs {
                     name: &h.name,
                     address: &h.address,
@@ -172,7 +178,19 @@ impl App {
                     settings: h.settings.as_ref(),
                     fingerprint_short: fp_parsed.map(|f| f.short()),
                     online,
+                    connected,
                 }
+            })
+            .collect();
+        let active_js: Vec<Value> = active
+            .iter()
+            .map(|(cid, label, addr, path)| {
+                json!({
+                    "id": format!("conn:{cid}"),
+                    "name": label,
+                    "address": addr,
+                    "path_short": path,
+                })
             })
             .collect();
         let self_fp = self.host.local_fingerprint();
@@ -190,6 +208,8 @@ impl App {
             "client_name": self.cfg.client_name,
             "check_updates": self.cfg.check_updates,
             "close_to_tray": self.cfg.close_to_tray,
+            "tabbed_sessions": self.cfg.tabbed_sessions,
+            "active_sessions": active_js,
             "autostart": crate::tray::autostart::enabled(),
             "update": self.updates.info,
             "computer_name": std::env::var("COMPUTERNAME").unwrap_or_default(),
@@ -201,6 +221,28 @@ impl App {
             "relay_status": rep.relays,
             "discovered": unpaired_discovered,
         })
+    }
+
+    /// Refresh both the WebUI active-session state and the system tray menu.
+    pub(super) fn sync_sessions_ui(&self) {
+        self.push_state();
+        if let Some(t) = &self.tray {
+            let items: Vec<(u64, String)> = self
+                .active_session_summaries()
+                .into_iter()
+                .map(|(cid, label, _, path)| {
+                    (
+                        cid,
+                        if path.is_empty() {
+                            label
+                        } else {
+                            format!("{label}（{path}）")
+                        },
+                    )
+                })
+                .collect();
+            t.update_sessions(&items);
+        }
     }
 
     /// Hosts or settings changed: refresh the page.
@@ -371,19 +413,46 @@ impl App {
             })(),
             "connect" => (|| {
                 let a = args(&c)?;
-                if self.pending.is_some() {
-                    return Err("正在连接中".to_string());
-                }
                 let address = a.address.trim().to_owned();
                 if address.is_empty() {
                     return Err("请输入地址".to_string());
                 }
                 let address = self.cfg.find(&address).map(|h| h.address.clone()).unwrap_or(address);
-                if self.connected_to(&address) {
-                    return Err("已经连接着这台设备（见它的远程窗口）".to_string());
+                if let Some(cid) = self.find_conn_by_host(&address) {
+                    self.focus_conn(cid);
+                    return Ok(Value::Null);
+                }
+                if self.pending.is_some() {
+                    return Err("正在连接中".to_string());
                 }
                 self.connect(address, a.name.filter(|n| !n.trim().is_empty()), None);
                 Ok(Value::Null)
+            })(),
+            "focus_host" => {
+                if let Some(addr) = c.args.get("address").and_then(Value::as_str) {
+                    if let Some(cid) = self.find_conn_by_host(addr) {
+                        self.focus_conn(cid);
+                    }
+                }
+                Ok(Value::Null)
+            }
+            "disconnect_host" => {
+                if let Some(addr) = c.args.get("address").and_then(Value::as_str) {
+                    if let Some(cid) = self.find_conn_by_host(addr) {
+                        self.disconnect_conn(cid);
+                    }
+                }
+                Ok(self.web_state())
+            }
+            "set_tabbed_sessions" => (|| {
+                let on = c.args.get("on").and_then(Value::as_bool).unwrap_or(false);
+                self.cfg.tabbed_sessions = on;
+                if on {
+                    self.merge_all_to_tabs();
+                } else {
+                    self.schedule_split_all_tabs();
+                }
+                self.save_cfg()
             })(),
             "pick_folder" => {
                 let picked = rfd::FileDialog::new().set_title("选择要共享给被控端的文件夹").pick_folder();

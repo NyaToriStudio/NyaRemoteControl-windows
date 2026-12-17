@@ -123,6 +123,7 @@ pub struct Session {
     pub stats: Arc<Shared>,
     pub store: Arc<FrameStore>,
     clip_tx: Option<Sender<ClipIn>>,
+    clip_active: Arc<std::sync::atomic::AtomicBool>,
     pub transfers: Vec<TransferView>,
     mic_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub gamepads: Option<crate::gamepad::Gamepads>,
@@ -215,9 +216,10 @@ impl Session {
             crate::audio::spawn(audio_rx, stats.clone());
         }
         let clip_files = link.neg.has(nya_proto::pb::Feature::FileTransfer) && link.neg.has(nya_proto::pb::Feature::ClipboardFiles);
+        let clip_active = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let clip_tx = opts.clipboard.then(|| {
             let (tx, rx) = crossbeam_channel::unbounded();
-            crate::clipboard::spawn(rx, net_tx.clone(), clip_files);
+            crate::clipboard::spawn(rx, net_tx.clone(), clip_files, clip_active.clone());
             tx
         });
         input::set_session(Some(net_tx.clone()));
@@ -256,6 +258,7 @@ impl Session {
             stats,
             store,
             clip_tx,
+            clip_active,
             transfers: Vec::new(),
             mic_stop: None,
             gamepads: None,
@@ -325,12 +328,20 @@ impl Session {
         self.send_input(Ev::ReleaseAll(pb::ReleaseAll {}));
     }
 
+    pub fn set_clip_active(&self, active: bool) {
+        self.clip_active.store(active, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn set_device(&mut self, dev: &D3dDevice) {
         self.dev = dev.clone();
         let _ = self.video_tx.send(VideoIn::Device(dev.clone()));
         for v in self.views.values() {
             let _ = v.video_tx.send(VideoIn::Device(dev.clone()));
         }
+    }
+
+    pub fn device_luid(&self) -> u64 {
+        self.dev.luid
     }
 
     /// Show host display `display_id` in an extra window: start its stream.

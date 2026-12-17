@@ -65,8 +65,10 @@ pub struct App {
     offered: Option<Invite>,
     /// The current connection (see `conn`) and the parked others.
     conn_id: u64,
+    tabbed: bool,
     next_conn: u64,
     others: Vec<conn::Conn>,
+    pending_unmerge: Vec<u64>,
     hook_installed: bool,
     /// Settings of the running session (the host's, with command-line
     /// overrides), and the host's address to save changes under.
@@ -250,8 +252,10 @@ impl App {
             auto_connect,
             updates: update::Updates::new(),
             conn_id: 0,
+            tabbed: false,
             next_conn: 0,
             others: Vec::new(),
+            pending_unmerge: Vec::new(),
             hook_installed: false,
             sd: Defaults::default(),
             session_host: String::new(),
@@ -681,7 +685,7 @@ impl App {
 
     fn finish_connect(&mut self, link: Box<Link>) {
         let Some(p) = self.pending.take() else { return };
-        if !self.activate_idle() {
+        if !self.prepare_new_session_slot() {
             self.notice(Kind::Error, "无法打开远程窗口");
             return;
         }
@@ -766,27 +770,142 @@ impl App {
             s.transport = net::Transport::parse(&d.transport);
         }
         self.set_grab(d.grab_keyboard);
+        self.set_exclusive_clip_active(self.conn_id);
         self.update_title();
+        self.sync_sessions_ui();
+    }
+
+    pub(super) fn disconnect_conn(&mut self, id: u64) {
+        let prev = self.conn_id;
+        if self.activate(id) {
+            self.end_session(None);
+        }
+        if prev != id && self.conn_id != prev {
+            let prev_alive = self.others.iter().any(|c| c.id == prev && c.session.is_some());
+            if prev_alive {
+                self.activate(prev);
+                self.request_redraw();
+            }
+        }
+    }
+
+    pub(super) fn disconnect_all_conns(&mut self) {
+        let ids: Vec<u64> = self
+            .active_session_summaries()
+            .into_iter()
+            .map(|(cid, _, _, _)| cid)
+            .collect();
+        for id in ids {
+            if self.activate(id) {
+                self.end_session(None);
+            }
+        }
+    }
+
+    fn end_window_sessions(&mut self) {
+        if self.tabbed {
+            let bg_ids: Vec<u64> = self
+                .others
+                .iter()
+                .filter(|c| c.session.is_some() && c.tabbed && c.window.is_none())
+                .map(|c| c.id)
+                .collect();
+            let fg_id = self.conn_id;
+            for bid in bg_ids {
+                if self.activate(bid) {
+                    self.end_session(None);
+                }
+            }
+            if self.activate(fg_id) {
+                self.end_session(Some((Kind::Info, "已断开连接".into())));
+            }
+        } else {
+            self.end_session(Some((Kind::Info, "已断开连接".into())));
+        }
     }
 
     fn end_session(&mut self, message: Option<(Kind, String)>) {
         self.close_all_extras();
         let Some(s) = self.session.take() else { return };
+        input::end_session(&s.net_tx);
         s.quit();
         drop(s);
-        self.set_fullscreen(false);
-        if let Some(w) = &self.window {
-            let _ = w.set_cursor_grab(CursorGrabMode::None);
-            w.set_cursor(CursorIcon::Default);
-            w.set_cursor_visible(true);
-        }
+        let was_tabbed = std::mem::replace(&mut self.tabbed, false);
         self.remote_buttons = 0;
-        self.show_session_window(false);
+
+        if was_tabbed && self.window.is_some() {
+            let next_tab = self
+                .others
+                .iter()
+                .find(|c| c.session.is_some() && c.tabbed && c.window.is_none())
+                .map(|c| c.id);
+            if let Some(next_id) = next_tab {
+                if let Some(w) = &self.window {
+                    let _ = w.set_cursor_grab(CursorGrabMode::None);
+                    w.set_cursor(CursorIcon::Default);
+                    w.set_cursor_visible(true);
+                }
+                let win = self.window.take();
+                let ren = self.renderer.take();
+                let gui = self.gui.take();
+                let luid = std::mem::replace(&mut self.adapter_luid, 0);
+                let foc = std::mem::replace(&mut self.focused, false);
+                let fs = std::mem::replace(&mut self.fullscreen, false);
+
+                if self.activate(next_id) {
+                    self.window = win;
+                    self.renderer = ren;
+                    self.gui = gui;
+                    self.adapter_luid = luid;
+                    self.focused = foc;
+                    self.fullscreen = fs;
+                    if let Some(dev) = self.renderer.as_ref().map(|r| r.dev.clone()) {
+                        if let Some(ns) = &mut self.session {
+                            if ns.device_luid() != dev.luid {
+                                ns.current = None;
+                                ns.set_device(&dev);
+                            }
+                        }
+                    }
+                    self.set_exclusive_clip_active(next_id);
+                    if let Some(ns) = &self.session {
+                        if foc {
+                            input::set_session(Some(ns.net_tx.clone()));
+                            if let Some(g) = &ns.gamepads {
+                                g.set_active(true);
+                            }
+                        }
+                    }
+                    self.show_remote_cursor();
+                    if let Some((kind, text)) = message {
+                        self.notice(kind, text);
+                    }
+                    self.update_title();
+                    self.sync_sessions_ui();
+                    self.request_redraw();
+                    return;
+                }
+            }
+        }
+
+        if self.window.is_some() {
+            self.set_fullscreen(false);
+            if let Some(w) = &self.window {
+                let _ = w.set_cursor_grab(CursorGrabMode::None);
+                w.set_cursor(CursorIcon::Default);
+                w.set_cursor_visible(true);
+            }
+            self.show_session_window(false);
+            self.update_title();
+            self.request_redraw();
+        } else if let Some(holder_id) = self.tab_window_holder_id() {
+            self.activate(holder_id);
+            self.request_redraw();
+        }
         if let Some((kind, text)) = message {
             self.notice(kind, text);
         }
-        self.update_title();
-        self.request_redraw();
+        self.sync_sessions_ui();
     }
 
     // ------------------------------------------------------------------ session
@@ -869,6 +988,11 @@ impl App {
                 }
             }
             Hotkey::ToggleToolbar => self.toolbar_open = !self.toolbar_open,
+            Hotkey::ShowLauncher => self.bring_launcher_back(),
+            Hotkey::NextTab => {
+                self.cycle_next_tab();
+                return;
+            }
             Hotkey::Display(n) => {
                 if let Some(s) = &mut self.session {
                     s.select_display_index(n);
@@ -895,6 +1019,17 @@ impl App {
         for a in actions {
             match a {
                 Action::Hotkey(h) => self.hotkey(h),
+                Action::ShowLauncher => self.bring_launcher_back(),
+                Action::SelectTab(id) => {
+                    self.select_tab(id);
+                }
+                Action::CloseTab(id) => self.disconnect_conn(id),
+                Action::DetachTab(id) => {
+                    if !self.pending_unmerge.contains(&id) {
+                        self.pending_unmerge.push(id);
+                    }
+                }
+                Action::MergeAllToTabs => self.merge_all_to_tabs(),
                 Action::SetGameMode(g) => {
                     if let Some(s) = &mut self.session {
                         s.set_game_mode(g);
@@ -1065,12 +1200,24 @@ impl App {
         }
         let Some(mut gui) = self.gui.take() else { return };
         let mut actions = Vec::new();
+        let tabs = self.tab_items_for_current();
+        let can_merge = self.standalone_session_window_count() >= 2;
         let (toolbar_open, hide_handle, fullscreen, hovering_file) =
             (self.toolbar_open, self.sd.hide_toolbar_handle, self.fullscreen, self.hovering_file);
         let session = &mut self.session;
         let frame = gui.run(&window, |ctx| {
             if let Some(s) = session.as_mut() {
-                ui::session_overlay(ctx, s, toolbar_open, hide_handle, fullscreen, hovering_file, &mut actions)
+                ui::session_overlay(
+                    ctx,
+                    s,
+                    &tabs,
+                    can_merge,
+                    toolbar_open,
+                    hide_handle,
+                    fullscreen,
+                    hovering_file,
+                    &mut actions,
+                )
             }
         });
         let over_ui = gui.ctx.is_pointer_over_area() || gui.ctx.is_using_pointer();
@@ -1246,11 +1393,12 @@ impl App {
                 }
             }
             Some(cursor_msg::Msg::State(st)) => {
-                let Some(w) = &self.window else { return };
                 if st.shape_id != s.cursor_shape {
                     if let Some(c) = s.cursors.get(&st.shape_id) {
                         if !self.cursor_over_ui {
-                            w.set_cursor(c.clone());
+                            if let Some(w) = &self.window {
+                                w.set_cursor(c.clone());
+                            }
                         }
                         s.cursor_shape = st.shape_id;
                     } else if s.cursor_log.line() {
@@ -1261,7 +1409,9 @@ impl App {
                     s.cursor_log.visibility(st.visible, 0, st.shape_id);
                     s.cursor_visible = st.visible;
                     if !s.relative && !self.cursor_over_ui {
-                        w.set_cursor_visible(st.visible);
+                        if let Some(w) = &self.window {
+                            w.set_cursor_visible(st.visible);
+                        }
                     }
                 }
             }
@@ -1284,6 +1434,8 @@ impl App {
             KeyCode::KeyF => Hotkey::ToggleFullscreen,
             KeyCode::KeyD => Hotkey::CtrlAltDel,
             KeyCode::KeyT => Hotkey::ToggleToolbar,
+            KeyCode::KeyH => Hotkey::ShowLauncher,
+            KeyCode::Tab => Hotkey::NextTab,
             KeyCode::KeyX => Hotkey::Quit,
             KeyCode::Digit1 => Hotkey::Display(1),
             KeyCode::Digit2 => Hotkey::Display(2),
@@ -1459,8 +1611,8 @@ impl ApplicationHandler<UiEvent> for App {
             }
         }
         match &event {
-            // Closing the session window disconnects; the launcher stays.
-            WindowEvent::CloseRequested => self.end_session(Some((Kind::Info, "已断开连接".into()))),
+            // Closing the session window disconnects its session(s); the launcher stays.
+            WindowEvent::CloseRequested => self.end_window_sessions(),
             WindowEvent::Resized(size) => {
                 if let Some(r) = self.renderer.as_mut() {
                     if let Err(e) = r.resize(size.width, size.height) {
@@ -1477,6 +1629,7 @@ impl ApplicationHandler<UiEvent> for App {
             WindowEvent::Focused(f) => {
                 self.focused = *f;
                 if *f {
+                    self.set_exclusive_clip_active(self.conn_id);
                     // The keyboard hook sends keys to the focused session.
                     if let Some(s) = &self.session {
                         input::set_session(Some(s.net_tx.clone()));
@@ -1576,6 +1729,9 @@ impl ApplicationHandler<UiEvent> for App {
             UiEvent::ConnectDone(d) => self.on_connect_done(d),
             UiEvent::Web(c) => self.on_web_call(c),
             UiEvent::Tray(crate::tray::TrayAction::Open) => self.bring_launcher_back(),
+            UiEvent::Tray(crate::tray::TrayAction::FocusConn(id)) => self.focus_conn(id),
+            UiEvent::Tray(crate::tray::TrayAction::DisconnectConn(id)) => self.disconnect_conn(id),
+            UiEvent::Tray(crate::tray::TrayAction::DisconnectAll) => self.disconnect_all_conns(),
             UiEvent::Tray(crate::tray::TrayAction::Quit) => {
                 tracing::info!("quit from the tray");
                 self.cancel_connect();
@@ -1775,6 +1931,7 @@ impl ApplicationHandler<UiEvent> for App {
                         if !p2p_fallback_notice.is_empty() {
                             s.notice(p2p_fallback_notice, Duration::from_secs(6));
                         }
+                        self.sync_sessions_ui();
                     }
                     UiEvent::Clipboard(t) => s.clipboard_from_host(t),
                     UiEvent::Reconnecting(msg) => {
@@ -1807,6 +1964,9 @@ impl ApplicationHandler<UiEvent> for App {
             if self.activate(id) {
                 wake = wake.min(self.conn_tick(el));
             }
+        }
+        if !self.pending_unmerge.is_empty() {
+            self.process_pending_unmerge(el);
         }
         self.keep_one_idle(el);
         // "本机" follows the service while the launcher is on screen (the
