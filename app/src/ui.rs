@@ -31,6 +31,7 @@ pub enum Action {
     NewVirtualWindow,
     SetDisplayChoice(crate::session::DisplayChoice),
     SetGrab(bool),
+    SetLocalIme(bool),
     SetPolicy(nya_proto::pb::BitratePolicy),
     SetMic(bool),
     /// Watching: operate the host (true: disconnect the current operator).
@@ -237,9 +238,48 @@ pub enum ExtraAction {
     Close,
 }
 
+/// Floating IME composition preview pill shown near the active caret/anchor
+/// while the user is composing with a local Windows IME (winit hides the OS
+/// composition box so the app can render it cleanly on top of the remote video).
+fn ime_preedit_pill(ctx: &egui::Context, preedit: Option<(&str, Option<(usize, usize)>, f32, f32)>) {
+    let Some((text, cursor, x, y)) = preedit else { return };
+    if text.is_empty() {
+        return;
+    }
+    let screen = ctx.screen_rect();
+    let px = x.clamp(8.0, (screen.width() - 40.0).max(8.0));
+    let py = (y - 2.0).clamp(8.0, (screen.height() - 32.0).max(8.0));
+    egui::Area::new(egui::Id::new("local-ime-preedit"))
+        .fixed_pos(egui::pos2(px, py))
+        .order(egui::Order::Tooltip)
+        .interactable(false)
+        .show(ctx, |ui| {
+            egui::Frame::NONE
+                .fill(Color32::from_rgba_unmultiplied(24, 26, 32, 238))
+                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(0x4c, 0x8d, 0xf6)))
+                .corner_radius(6)
+                .inner_margin(egui::Margin::symmetric(8, 3))
+                .show(ui, |ui| {
+                    let display = match cursor {
+                        Some((pos, _)) if pos <= text.len() && text.is_char_boundary(pos) => {
+                            format!("{}│{}", &text[..pos], &text[pos..])
+                        }
+                        _ => text.to_owned(),
+                    };
+                    ui.label(RichText::new(display).color(Color32::WHITE).underline());
+                });
+        });
+}
+
 /// Toolbar of an extra window (another host display): name, fullscreen, close.
 /// Opens and hides like the main bar.
-pub fn extra_overlay(ctx: &egui::Context, title: &str, status: &str, fullscreen: bool) -> ExtraAction {
+pub fn extra_overlay(
+    ctx: &egui::Context,
+    title: &str,
+    status: &str,
+    fullscreen: bool,
+    ime_preedit: Option<(&str, Option<(usize, usize)>, f32, f32)>,
+) -> ExtraAction {
     let mut action = ExtraAction::None;
     auto_hide_bar(ctx, "extra-toolbar", false, false, title, |ui, _| {
         ui.horizontal(|ui| {
@@ -266,6 +306,7 @@ pub fn extra_overlay(ctx: &egui::Context, title: &str, status: &str, fullscreen:
                 });
             });
     }
+    ime_preedit_pill(ctx, ime_preedit);
     action
 }
 
@@ -445,6 +486,19 @@ fn more_menu(
             mouse_lock_toggle(ui, s, actions);
             mic_toggle(ui, s, actions);
             ui.separator();
+        }
+        if s.text_input_supported {
+            let mut ime = s.local_ime;
+            if ui
+                .toggle_value(&mut ime, "本机输入法直传")
+                .on_hover_text("直接使用本机 Windows 输入法组词，确认后把文字直传到被控端（跨系统或高延迟时更顺手）")
+                .changed()
+            {
+                actions.push(Action::SetLocalIme(ime));
+            }
+        } else {
+            ui.add_enabled(false, egui::Button::new("本机输入法直传"))
+                .on_disabled_hover_text("被控端版本较旧，不支持文本直传");
         }
         if ui.button("发送文件…").on_hover_text("也可以直接把文件拖进窗口").clicked() {
             actions.push(Action::PickFiles);
@@ -650,6 +704,7 @@ pub fn session_overlay(
     hide_handle: bool,
     fullscreen: bool,
     hovering_file: bool,
+    ime_preedit: Option<(&str, Option<(usize, usize)>, f32, f32)>,
     actions: &mut Vec<Action>,
 ) {
     let tab_pos = if tabs.len() >= 2 {
@@ -779,6 +834,16 @@ pub fn session_overlay(
                         if ui.toggle_value(&mut grab, "键盘").on_hover_text("捕获键盘：Win 键等组合键发给被控端，Ctrl+Alt+Shift+Q").changed() {
                             actions.push(Action::SetGrab(grab));
                         }
+                        if s.local_ime {
+                            let mut ime = true;
+                            if ui
+                                .toggle_value(&mut ime, "IME")
+                                .on_hover_text("本机输入法直传已开启（点击关闭）")
+                                .changed()
+                            {
+                                actions.push(Action::SetLocalIme(false));
+                            }
+                        }
                         if !compact {
                             mouse_lock_toggle(ui, s, actions);
                             mic_toggle(ui, s, actions);
@@ -861,6 +926,7 @@ pub fn session_overlay(
             actions.push(Action::Hotkey(Hotkey::ToggleStats));
         }
     }
+    ime_preedit_pill(ctx, ime_preedit);
 }
 
 /// A status message in its box: one line as wide as the text needs (an

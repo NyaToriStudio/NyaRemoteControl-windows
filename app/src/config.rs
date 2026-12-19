@@ -83,6 +83,8 @@ pub struct Defaults {
     pub mic: bool,
     /// Capture the keyboard (Win key combinations go to the host) after connecting.
     pub grab_keyboard: bool,
+    /// Use this computer's local Windows IME and send committed Unicode text to the host.
+    pub local_ime: bool,
     /// Folders of this computer shown on the host as a drive (needs WinFsp there).
     pub shared_folders: Vec<SharedFolder>,
     /// What to do with the host's print jobs: "print" (default printer) | "open" | "save"
@@ -163,6 +165,7 @@ impl Default for Defaults {
             multi_window: false,
             mic: false,
             grab_keyboard: true,
+            local_ime: false,
             shared_folders: Vec::new(),
             print_mode: "print".into(),
             hdr: true,

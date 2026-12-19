@@ -45,6 +45,7 @@ pub(super) struct Conn {
     pub(super) toolbar_open: bool,
     pub(super) cursor_over_ui: bool,
     pub(super) remote_buttons: u8,
+    pub(super) ime: crate::ime::LocalIme,
     pub(super) repaint_at: Option<Instant>,
     pub(super) hovering_file: bool,
     pub(super) dropped: Vec<PathBuf>,
@@ -92,6 +93,7 @@ impl App {
         swap(&mut self.toolbar_open, &mut c.toolbar_open);
         swap(&mut self.cursor_over_ui, &mut c.cursor_over_ui);
         swap(&mut self.remote_buttons, &mut c.remote_buttons);
+        swap(&mut self.ime, &mut c.ime);
         swap(&mut self.repaint_at, &mut c.repaint_at);
         swap(&mut self.hovering_file, &mut c.hovering_file);
         swap(&mut self.dropped, &mut c.dropped);
@@ -376,9 +378,13 @@ impl App {
         if let Some(s) = &self.session {
             if foc {
                 input::set_session(Some(s.net_tx.clone()));
+                input::set_local_ime(s.local_ime);
                 if let Some(g) = &s.gamepads {
                     g.set_active(true);
                 }
+            }
+            if let Some(w) = &self.window {
+                w.set_ime_allowed(s.local_ime);
             }
         }
         self.show_remote_cursor();

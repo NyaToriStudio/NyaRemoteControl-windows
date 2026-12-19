@@ -1,9 +1,11 @@
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::Receiver;
+use crossbeam_channel::{Receiver, Sender};
 use nya_proto::pb::{self, input_msg::Ev};
 use nya_win::desktop::DesktopTracker;
 use nya_win::input::{Button, DisplayRect, Injector};
+
+use super::caret::CaretCmd;
 
 pub enum InputCmd {
     Event(pb::InputMsg),
@@ -26,7 +28,7 @@ fn button(b: i32) -> Option<Button> {
     })
 }
 
-pub fn thread(rx: Receiver<InputCmd>, sink: super::Sink) {
+pub fn thread(rx: Receiver<InputCmd>, sink: super::Sink, caret_tx: Sender<CaretCmd>) {
     let mut inj = Injector::new();
     let mut pads = super::gamepad::Pads::new(sink);
     let mut desktop = DesktopTracker::new();
@@ -68,13 +70,24 @@ pub fn thread(rx: Receiver<InputCmd>, sink: super::Sink) {
                 Ev::MouseButton(b) => {
                     if let Some(btn) = button(b.button) {
                         inj.button(btn, b.down);
+                        if !b.down {
+                            let _ = caret_tx.try_send(CaretCmd::Poke);
+                        }
                     }
                 }
                 Ev::Wheel(w) => inj.wheel(w.dx, w.dy),
-                Ev::Key(k) => inj.key(k.scancode as u16, k.extended, k.down),
+                Ev::Key(k) => {
+                    inj.key(k.scancode as u16, k.extended, k.down);
+                    if k.down {
+                        let _ = caret_tx.try_send(CaretCmd::Poke);
+                    }
+                }
                 Ev::ReleaseAll(_) => inj.release_all(),
                 Ev::Gamepad(g) => pads.update(&g),
-                Ev::Text(t) => inj.text(&t.text),
+                Ev::Text(t) => {
+                    inj.text(&t.text);
+                    let _ = caret_tx.try_send(CaretCmd::Poke);
+                }
             },
             InputCmd::Event(_) => {}
             InputCmd::SetRect(slot, r) => {

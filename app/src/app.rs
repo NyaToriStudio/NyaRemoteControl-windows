@@ -111,6 +111,7 @@ pub struct App {
     cursor_over_ui: bool,
     /// Buttons pressed on the remote side (their releases must follow).
     remote_buttons: u8,
+    ime: crate::ime::LocalIme,
     repaint_at: Option<Instant>,
     exit: bool,
     hovering_file: bool,
@@ -284,6 +285,7 @@ impl App {
             mods: Default::default(),
             cursor_over_ui: false,
             remote_buttons: 0,
+            ime: Default::default(),
             repaint_at: None,
             exit: false,
             hovering_file: false,
@@ -770,6 +772,7 @@ impl App {
             s.transport = net::Transport::parse(&d.transport);
         }
         self.set_grab(d.grab_keyboard);
+        self.set_local_ime(d.local_ime);
         self.set_exclusive_clip_active(self.conn_id);
         self.update_title();
         self.sync_sessions_ui();
@@ -828,6 +831,11 @@ impl App {
         self.close_all_extras();
         let Some(s) = self.session.take() else { return };
         input::end_session(&s.net_tx);
+        input::set_local_ime(false);
+        self.ime.reset();
+        if let Some(w) = &self.window {
+            w.set_ime_allowed(false);
+        }
         s.quit();
         drop(s);
         let was_tabbed = std::mem::replace(&mut self.tabbed, false);
@@ -871,9 +879,13 @@ impl App {
                     if let Some(ns) = &self.session {
                         if foc {
                             input::set_session(Some(ns.net_tx.clone()));
+                            input::set_local_ime(ns.local_ime);
                             if let Some(g) = &ns.gamepads {
                                 g.set_active(true);
                             }
+                        }
+                        if let Some(w) = &self.window {
+                            w.set_ime_allowed(ns.local_ime);
                         }
                     }
                     self.show_remote_cursor();
@@ -1015,6 +1027,45 @@ impl App {
         self.update_title();
     }
 
+    fn set_local_ime(&mut self, on: bool) {
+        let enabled = on && self.session.as_ref().is_some_and(|s| s.text_input_supported);
+        tracing::info!("local IME pass-through {}", if enabled { "on" } else { "off" });
+        if let Some(s) = &mut self.session {
+            s.local_ime = enabled;
+        }
+        input::set_local_ime(enabled);
+        if !enabled {
+            self.ime.reset();
+            for w in self.extras.values_mut() {
+                w.ime.reset();
+            }
+        }
+        if let Some(w) = &self.window {
+            w.set_ime_allowed(enabled);
+        }
+        for w in self.extras.values() {
+            w.window.set_ime_allowed(enabled);
+        }
+        if enabled {
+            self.sync_main_ime_cursor_area();
+            if let Some(s) = &self.session {
+                for w in self.extras.values_mut() {
+                    let size = s.views.get(&w.slot).and_then(|v| v.current.as_ref().map(|c| (c.width, c.height)));
+                    let caret = s.views.get(&w.slot).and_then(|v| v.caret.as_ref());
+                    w.ime.sync_cursor_area(&w.window, w.renderer.width, w.renderer.height, size, caret);
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    fn sync_main_ime_cursor_area(&mut self) {
+        let (Some(window), Some(r), Some(s)) = (&self.window, &self.renderer, &self.session) else {
+            return;
+        };
+        self.ime.sync_cursor_area(window, r.width, r.height, s.video_size(), s.caret.as_ref());
+    }
+
     fn apply(&mut self, actions: Vec<Action>) {
         for a in actions {
             match a {
@@ -1057,6 +1108,10 @@ impl App {
                 Action::SetGrab(on) => {
                     self.set_grab(on);
                     self.remember(|d| d.grab_keyboard = on);
+                }
+                Action::SetLocalIme(on) => {
+                    self.set_local_ime(on);
+                    self.remember(|d| d.local_ime = on);
                 }
                 Action::ToggleUsb => {
                     let open = self.session.as_ref().is_some_and(|s| !s.usb_open);
@@ -1204,6 +1259,7 @@ impl App {
         let can_merge = self.standalone_session_window_count() >= 2;
         let (toolbar_open, hide_handle, fullscreen, hovering_file) =
             (self.toolbar_open, self.sd.hide_toolbar_handle, self.fullscreen, self.hovering_file);
+        let preedit = self.ime.preedit_overlay(window.scale_factor());
         let session = &mut self.session;
         let frame = gui.run(&window, |ctx| {
             if let Some(s) = session.as_mut() {
@@ -1216,6 +1272,7 @@ impl App {
                     hide_handle,
                     fullscreen,
                     hovering_file,
+                    preedit,
                     &mut actions,
                 )
             }
@@ -1415,6 +1472,29 @@ impl App {
                     }
                 }
             }
+            Some(cursor_msg::Msg::Caret(ct)) if ct.slot != 0 => {
+                let local_ime = s.local_ime;
+                let size = if let Some(v) = s.views.get_mut(&ct.slot) {
+                    v.caret = Some(ct);
+                    v.current.as_ref().map(|c| (c.width, c.height))
+                } else {
+                    None
+                };
+                if local_ime {
+                    if let Some(w) = self.extras.values_mut().find(|w| w.slot == ct.slot) {
+                        w.ime.sync_cursor_area(&w.window, w.renderer.width, w.renderer.height, size, Some(&ct));
+                    }
+                }
+            }
+            Some(cursor_msg::Msg::Caret(ct)) => {
+                s.caret = Some(ct);
+                if s.local_ime {
+                    let size = s.video_size();
+                    if let (Some(w), Some(r)) = (&self.window, &self.renderer) {
+                        self.ime.sync_cursor_area(w, r.width, r.height, size, Some(&ct));
+                    }
+                }
+            }
             None => {}
         }
     }
@@ -1450,6 +1530,7 @@ impl App {
         let over_ui = self.gui.as_ref().is_some_and(|g| g.ctx.is_pointer_over_area() || g.ctx.is_using_pointer());
         match event {
             WindowEvent::CursorMoved { position, .. } => {
+                self.ime.last_cursor = Some((position.x, position.y));
                 self.update_cursor_over_ui(over_ui);
                 let relative = self.session.as_ref().is_some_and(|s| s.relative);
                 if !over_ui && !relative && self.focused {
@@ -1476,6 +1557,12 @@ impl App {
                 let down = *state == ElementState::Pressed;
                 // Presses on the toolbar stay local; a release always follows its press.
                 let forward = if down { !over_ui } else { self.remote_buttons & bit != 0 };
+                if down && !over_ui && *button == MouseButton::Left {
+                    self.ime.on_click();
+                    if self.session.as_ref().is_some_and(|s| s.local_ime) {
+                        self.sync_main_ime_cursor_area();
+                    }
+                }
                 if forward {
                     if down {
                         self.remote_buttons |= bit;
@@ -1498,6 +1585,17 @@ impl App {
                     }
                 }
             }
+            WindowEvent::Ime(ime) => {
+                if self.focused && input::grabbed() {
+                    if let (Some(window), Some(r), Some(s)) = (&self.window, &self.renderer, &self.session) {
+                        if s.local_ime
+                            && self.ime.handle_ime_event(ime, s, window, r.width, r.height, s.video_size(), s.caret.as_ref())
+                        {
+                            window.request_redraw();
+                        }
+                    }
+                }
+            }
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
                 if let Some(s) = &mut self.session {
                     s.winit_keys += 1;
@@ -1507,10 +1605,17 @@ impl App {
                     return;
                 }
                 // Keys the hook forwarded were swallowed and never reach the window, so
-                // anything arriving here still has to go to the host (the hook is
-                // not running, or missed the key).
+                // anything arriving here still has to go to the host (either local IME
+                // pass-through is on, or the hook is not running / missed the key).
                 if input::grabbed() && self.focused {
-                    if !is_synthetic {
+                    let local_ime = self.session.as_ref().is_some_and(|s| s.local_ime);
+                    if local_ime {
+                        if let Some(s) = &self.session {
+                            if self.ime.handle_key(event, self.mods, s) {
+                                return;
+                            }
+                        }
+                    } else if !is_synthetic {
                         input::key_missed_hook();
                     }
                     use winit::platform::scancode::PhysicalKeyExtScancode;
@@ -1631,9 +1736,17 @@ impl ApplicationHandler<UiEvent> for App {
                 if *f {
                     self.set_exclusive_clip_active(self.conn_id);
                     // The keyboard hook sends keys to the focused session.
-                    if let Some(s) = &self.session {
+                    let local_ime = if let Some(s) = &self.session {
                         input::set_session(Some(s.net_tx.clone()));
+                        input::set_local_ime(s.local_ime);
                         input::reinstall_hook();
+                        window.set_ime_allowed(s.local_ime);
+                        s.local_ime
+                    } else {
+                        false
+                    };
+                    if local_ime {
+                        self.sync_main_ime_cursor_area();
                     }
                 }
                 if *f {
@@ -1644,6 +1757,7 @@ impl ApplicationHandler<UiEvent> for App {
                     g.set_active(*f);
                 }
                 if !*f {
+                    self.ime.reset();
                     input::reset_modifiers();
                     if let Some(s) = &self.session {
                         s.release_all();

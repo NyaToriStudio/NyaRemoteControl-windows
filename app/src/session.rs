@@ -59,6 +59,7 @@ pub struct View {
     pub current: Option<Arc<Slot>>,
     pub cursor_shape: u32,
     pub cursor_visible: bool,
+    pub caret: Option<pb::CaretState>,
     pub status: String,
     pub capture_note: String,
 }
@@ -116,6 +117,10 @@ pub struct Session {
     next_slot: u32,
     /// The host can stream several displays at once.
     pub multi_supported: bool,
+    /// The host speaks FEATURE_TEXT_INPUT (local IME direct Unicode input).
+    pub text_input_supported: bool,
+    /// Local Windows IME direct pass-through is currently active for this session.
+    pub local_ime: bool,
     dev: D3dDevice,
     hw_decode: bool,
     caps: pb::ClientCaps,
@@ -158,6 +163,7 @@ pub struct Session {
     pub cursors: HashMap<u32, CustomCursor>,
     pub cursor_shape: u32,
     pub cursor_visible: bool,
+    pub caret: Option<pb::CaretState>,
     pub cursor_log: CursorLog,
     /// Host's capture note shown as the status (`ServerStats.capture_note`).
     pub capture_note: String,
@@ -226,6 +232,7 @@ impl Session {
 
         let start = params.start.clone();
         let multi_supported = link.neg.has(nya_proto::pb::Feature::MultiStream);
+        let text_input_supported = link.neg.has(nya_proto::pb::Feature::TextInput);
         let caps = params.caps.clone();
         let route_mode = params.route_mode.as_str().to_string();
         let preferred_relay = params.preferred_relay.clone();
@@ -251,6 +258,8 @@ impl Session {
             views: Default::default(),
             next_slot: 1,
             multi_supported,
+            text_input_supported,
+            local_ime: false,
             dev: dev.clone(),
             hw_decode: opts.hw_decode,
             caps,
@@ -283,6 +292,7 @@ impl Session {
             cursors: HashMap::new(),
             cursor_shape: 0,
             cursor_visible: true,
+            caret: None,
             cursor_log: CursorLog::default(),
             capture_note: String::new(),
             relative: false,
@@ -379,6 +389,7 @@ impl Session {
                 current: None,
                 cursor_shape: 0,
                 cursor_visible: true,
+                caret: None,
                 status: "连接中".into(),
                 capture_note: String::new(),
             },

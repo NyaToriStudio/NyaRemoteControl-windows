@@ -15,6 +15,7 @@ mod clipboard;
 mod config;
 mod diag;
 mod events;
+mod ime;
 mod input;
 mod mic;
 mod net;

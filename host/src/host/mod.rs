@@ -4,6 +4,7 @@
 //! the dispatcher routes [`HostCommand`]s to them.
 
 mod audio;
+mod caret;
 pub mod clipboard;
 mod cursor;
 mod drives;
@@ -71,15 +72,16 @@ pub fn run(mut commands: mpsc::UnboundedReceiver<HostCommand>, events: mpsc::Sen
     let (audio_tx, audio_rx) = crossbeam_channel::unbounded();
     let (clip_tx, clip_rx) = crossbeam_channel::unbounded();
     let (mic_tx, mic_rx) = crossbeam_channel::bounded(256);
+    let (caret_tx, caret_rx) = crossbeam_channel::unbounded();
 
     let threads = vec![
         spawn("nya-video", {
-            let (sink, cfg, input_tx) = (sink.clone(), cfg.clone(), input_tx.clone());
-            move || video::thread(video_rx, sink, input_tx, cfg)
+            let (sink, cfg, input_tx, caret_tx) = (sink.clone(), cfg.clone(), input_tx.clone(), caret_tx.clone());
+            move || video::thread(video_rx, sink, input_tx, caret_tx, cfg)
         }),
         spawn("nya-input", {
-            let sink = sink.clone();
-            move || input::thread(input_rx, sink)
+            let (sink, caret_tx) = (sink.clone(), caret_tx.clone());
+            move || input::thread(input_rx, sink, caret_tx)
         }),
         spawn("nya-audio", {
             let sink = sink.clone();
@@ -89,6 +91,10 @@ pub fn run(mut commands: mpsc::UnboundedReceiver<HostCommand>, events: mpsc::Sen
         spawn("nya-clipboard", {
             let sink = sink.clone();
             move || clipboard::thread(clip_rx, sink)
+        }),
+        spawn("nya-caret", {
+            let sink = sink.clone();
+            move || caret::thread(caret_rx, sink)
         }),
     ];
 
@@ -154,6 +160,7 @@ pub fn run(mut commands: mpsc::UnboundedReceiver<HostCommand>, events: mpsc::Sen
                 let _ = input_tx.send(input::InputCmd::ReleaseAll);
                 let _ = input_tx.send(input::InputCmd::UnplugPads);
                 let _ = clip_tx.send(clipboard::ClipCmd::Enable(false));
+                let _ = caret_tx.send(caret::CaretCmd::ClearAll);
             }
             Cmd::DriveChanged(d) => drives::announce(&d.letter, d.added),
             Cmd::Shutdown(_) => break,
@@ -164,6 +171,7 @@ pub fn run(mut commands: mpsc::UnboundedReceiver<HostCommand>, events: mpsc::Sen
     let _ = video_tx.send(video::VideoCmd::Shutdown);
     let _ = input_tx.send(input::InputCmd::ReleaseAll);
     let _ = input_tx.send(input::InputCmd::Shutdown);
+    let _ = caret_tx.send(caret::CaretCmd::Shutdown);
     let _ = audio_tx.send(false);
     drop(audio_tx);
     drop(clip_tx);

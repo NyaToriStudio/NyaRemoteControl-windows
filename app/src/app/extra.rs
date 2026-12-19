@@ -21,11 +21,12 @@ use crate::input;
 pub(super) struct ExtraWindow {
     pub slot: u32,
     pub window: Arc<Window>,
-    renderer: Renderer,
+    pub(super) renderer: Renderer,
     gui: Gui,
     remote_buttons: u8,
     pub fullscreen: bool,
     focused: bool,
+    pub(super) ime: crate::ime::LocalIme,
 }
 
 /// Displays the "one window per display" setting already opened this session
@@ -86,8 +87,22 @@ impl App {
             (Err(e), _) | (_, Err(e)) => return tracing::warn!("extra window renderer: {e:#}"),
         };
         input::set_extra_window(h, true);
+        let local_ime = s.local_ime;
+        window.set_ime_allowed(local_ime);
         let slot = s.open_view(display_id);
-        self.extras.insert(window.id(), ExtraWindow { slot, window: window.clone(), renderer, gui, remote_buttons: 0, fullscreen: false, focused: true });
+        self.extras.insert(
+            window.id(),
+            ExtraWindow {
+                slot,
+                window: window.clone(),
+                renderer,
+                gui,
+                remote_buttons: 0,
+                fullscreen: false,
+                focused: true,
+                ime: Default::default(),
+            },
+        );
         window.request_redraw();
         // A virtual screen shown here takes this window's size.
         self.schedule_vd_fit();
@@ -216,18 +231,33 @@ impl App {
             WindowEvent::RedrawRequested => self.draw_extra(id),
             WindowEvent::Focused(f) => {
                 w.focused = *f;
-                if *f && self.session.is_some() {
-                    input::reinstall_hook();
+                if *f {
+                    if let Some(s) = &self.session {
+                        input::set_session(Some(s.net_tx.clone()));
+                        input::set_local_ime(s.local_ime);
+                        input::reinstall_hook();
+                        window.set_ime_allowed(s.local_ime);
+                        if s.local_ime {
+                            let size = s.views.get(&w.slot).and_then(|v| v.current.as_ref().map(|c| (c.width, c.height)));
+                            let caret = s.views.get(&w.slot).and_then(|v| v.caret.as_ref());
+                            w.ime.sync_cursor_area(&window, w.renderer.width, w.renderer.height, size, caret);
+                        }
+                    }
                 }
                 if !*f {
                     w.remote_buttons = 0;
+                    w.ime.reset();
                     input::reset_modifiers();
                     if let Some(s) = &self.session {
                         s.release_all();
                     }
                 }
             }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+            }
             WindowEvent::CursorMoved { position, .. } => {
+                w.ime.last_cursor = Some((position.x, position.y));
                 if !over_ui && w.focused {
                     let slot = w.slot;
                     let size = self.session.as_ref().and_then(|s| s.views.get(&slot)).and_then(|v| v.current.as_ref().map(|c| (c.width, c.height)));
@@ -247,6 +277,16 @@ impl App {
                 let Some((b, bit)) = button_of(button) else { return };
                 let down = *state == ElementState::Pressed;
                 let forward = if down { !over_ui } else { w.remote_buttons & bit != 0 };
+                if down && !over_ui && *button == MouseButton::Left {
+                    w.ime.on_click();
+                    if let Some(s) = &self.session {
+                        if s.local_ime {
+                            let size = s.views.get(&w.slot).and_then(|v| v.current.as_ref().map(|c| (c.width, c.height)));
+                            let caret = s.views.get(&w.slot).and_then(|v| v.caret.as_ref());
+                            w.ime.sync_cursor_area(&window, w.renderer.width, w.renderer.height, size, caret);
+                        }
+                    }
+                }
                 if forward {
                     if down {
                         w.remote_buttons |= bit;
@@ -269,13 +309,34 @@ impl App {
                     }
                 }
             }
+            WindowEvent::Ime(ime) => {
+                if w.focused && input::grabbed() {
+                    if let Some(s) = &self.session {
+                        if s.local_ime {
+                            let size = s.views.get(&w.slot).and_then(|v| v.current.as_ref().map(|c| (c.width, c.height)));
+                            let caret = s.views.get(&w.slot).and_then(|v| v.caret.as_ref());
+                            if w.ime.handle_ime_event(ime, s, &window, w.renderer.width, w.renderer.height, size, caret) {
+                                window.request_redraw();
+                            }
+                        }
+                    }
+                }
+            }
             WindowEvent::KeyboardInput { event, is_synthetic, .. } => {
-                // Same keys as the main window (hotkeys, keys the hook didn't take).
+                // Same keys as the main window (hotkeys, local IME, or keys the hook didn't take).
                 if let Some(h) = self.hotkey_from_key(event) {
                     return self.hotkey(h);
                 }
                 if input::grabbed() {
-                    if !is_synthetic {
+                    let local_ime = self.session.as_ref().is_some_and(|s| s.local_ime);
+                    if local_ime {
+                        let mods = self.mods;
+                        if let (Some(w), Some(s)) = (self.extras.get_mut(&id), &self.session) {
+                            if w.ime.handle_key(event, mods, s) {
+                                return;
+                            }
+                        }
+                    } else if !is_synthetic {
                         input::key_missed_hook();
                     }
                     use winit::platform::scancode::PhysicalKeyExtScancode;
@@ -315,8 +376,9 @@ impl App {
         let current = v.current.clone();
         let window = w.window.clone();
         let fullscreen = w.fullscreen;
+        let preedit = w.ime.preedit_overlay(window.scale_factor());
         let mut action = ExtraAction::None;
-        let frame = w.gui.run(&window, |ctx| action = ui::extra_overlay(ctx, &title, &status, fullscreen));
+        let frame = w.gui.run(&window, |ctx| action = ui::extra_overlay(ctx, &title, &status, fullscreen, preedit));
         // egui set its own cursor (pointer came back, or left a button): the remote one again.
         if frame.cursor_set && !(w.gui.ctx.is_pointer_over_area() || w.gui.ctx.is_using_pointer()) {
             if let Some(v) = s.views.get(&w.slot) {

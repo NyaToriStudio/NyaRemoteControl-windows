@@ -11,6 +11,7 @@ use nya_proto::pb;
 use nya_win::desktop::DesktopTracker;
 use nya_win::topology::Topology;
 
+use super::caret::CaretCmd;
 use super::input::InputCmd;
 use super::pipeline::{Pipeline, Step};
 use super::select::{self, EncoderProbe, Plan};
@@ -147,7 +148,7 @@ fn luids(t: &Topology) -> Vec<u64> {
     v
 }
 
-pub fn thread(rx: Receiver<VideoCmd>, sink: Sink, input_tx: Sender<InputCmd>, cfg: HostConfig) {
+pub fn thread(rx: Receiver<VideoCmd>, sink: Sink, input_tx: Sender<InputCmd>, caret_tx: Sender<CaretCmd>, cfg: HostConfig) {
     nya_win::com_init();
     nya_win::mmcss_boost("Capture");
     let mut desktop = DesktopTracker::new();
@@ -226,12 +227,13 @@ pub fn thread(rx: Receiver<VideoCmd>, sink: Sink, input_tx: Sender<InputCmd>, cf
                         x.drop_pipe();
                         tracing::info!("stream slot {slot} stopped");
                     }
+                    let _ = caret_tx.send(CaretCmd::ClearSlot(slot));
                     if slot == 0 {
-                        stop_all(&mut st, false, &sink, &cfg);
+                        stop_all(&mut st, false, &sink, &caret_tx, &cfg);
                     }
                     split_bitrate(&mut st);
                 }
-                VideoCmd::StopAll { immediate } => stop_all(&mut st, immediate, &sink, &cfg),
+                VideoCmd::StopAll { immediate } => stop_all(&mut st, immediate, &sink, &caret_tx, &cfg),
                 VideoCmd::Keyframe(slot) => {
                     if let Some(p) = st.slots.get_mut(&slot).and_then(|x| x.pipe.as_mut()) {
                         p.request_keyframe();
@@ -338,6 +340,7 @@ pub fn thread(rx: Receiver<VideoCmd>, sink: Sink, input_tx: Sender<InputCmd>, cf
                 Ok(p) => {
                     sink.send(Ev::StreamStarted(p.started.clone()));
                     let _ = input_tx.send(InputCmd::SetRect(*id, p.rect));
+                    let _ = caret_tx.send(CaretCmd::SetRect(*id, p.rect));
                     let x = st.slots.get_mut(id).unwrap();
                     x.pipe = Some(p);
                     x.retry_at = None;
@@ -380,10 +383,11 @@ pub fn thread(rx: Receiver<VideoCmd>, sink: Sink, input_tx: Sender<InputCmd>, cf
 /// The client left: all streams stop; on clean disconnect (`immediate == true`)
 /// the virtual display is released right away, otherwise it outlives the client
 /// briefly (`VD_GRACE`) for reconnects/route switches.
-fn stop_all(st: &mut State, immediate: bool, sink: &Sink, cfg: &HostConfig) {
+fn stop_all(st: &mut State, immediate: bool, sink: &Sink, caret_tx: &Sender<CaretCmd>, cfg: &HostConfig) {
     for (_, mut x) in std::mem::take(&mut st.slots) {
         x.drop_pipe();
     }
+    let _ = caret_tx.send(CaretCmd::ClearAll);
     st.bitrate_total = None;
     if let Some(vd) = st.vd.as_mut() {
         vd.unblock_input();

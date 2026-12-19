@@ -457,6 +457,7 @@ async fn run_session(
     generation.mark_unchanged();
     let audio_on = neg.has(Feature::Audio);
     let clipboard_on = neg.has(Feature::ClipboardText);
+    let ime_caret_on = neg.has(Feature::ImeCaret);
 
     let mut abr: Option<crate::abr::Abr> = None;
     let mut abr_tick = tokio::time::interval(Duration::from_millis(250));
@@ -708,10 +709,12 @@ async fn run_session(
                         }
                     }
                     Some(Ev::Cursor(c)) => {
-                        if cursor_tx.try_send(c).is_err() {
-                            cursor_dropped += 1;
-                            if cursor_dropped.is_power_of_two() {
-                                tracing::warn!("cursor stream backed up: {cursor_dropped} cursor updates dropped");
+                        if !matches!(c.msg, Some(pb::cursor_msg::Msg::Caret(_))) || ime_caret_on {
+                            if cursor_tx.try_send(c).is_err() {
+                                cursor_dropped += 1;
+                                if cursor_dropped.is_power_of_two() {
+                                    tracing::warn!("cursor stream backed up: {cursor_dropped} cursor updates dropped");
+                                }
                             }
                         }
                     }

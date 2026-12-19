@@ -50,6 +50,9 @@ struct HookState {
     /// Extra session windows (other host displays); keys go to the host from those too.
     extra: Mutex<Vec<isize>>,
     grab: AtomicBool,
+    /// Local Windows IME pass-through: let normal keys reach the window so TSF/IMM32
+    /// can compose locally; keep session hotkeys and Alt+Tab/Alt+Esc intercepted.
+    local_ime: AtomicBool,
     mods: AtomicU8,
     tx: Mutex<Option<UnboundedSender<NetCmd>>>,
     ui: Mutex<Option<Ui>>,
@@ -182,6 +185,7 @@ fn state() -> &'static HookState {
         hwnd: AtomicIsize::new(0),
         extra: Mutex::new(Vec::new()),
         grab: AtomicBool::new(true),
+        local_ime: AtomicBool::new(false),
         mods: AtomicU8::new(0),
         tx: Mutex::new(None),
         ui: Mutex::new(None),
@@ -265,6 +269,10 @@ pub fn grabbed() -> bool {
     state().grab.load(Ordering::SeqCst)
 }
 
+pub fn set_local_ime(on: bool) {
+    state().local_ime.store(on, Ordering::SeqCst);
+}
+
 fn hotkey_for(vk: u32) -> Option<Hotkey> {
     Some(match vk {
         0x51 => Hotkey::ToggleGrab,       // Q
@@ -336,6 +344,16 @@ unsafe extern "system" fn hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRE
                 }
             }
             if s.grab.load(Ordering::Relaxed) {
+                if s.local_ime.load(Ordering::Relaxed) {
+                    // Local IME pass-through: only intercept Alt+Tab / Alt+Esc (which
+                    // Windows shell would steal locally); let all other keys flow to the
+                    // window so Windows TSF/IMM32 handles IME composition and switching.
+                    let m = s.mods.load(Ordering::Relaxed);
+                    let alt_shell = (m & ALT != 0) && (m & CTRL == 0) && matches!(kb.vkCode, 0x09 | 0x1B);
+                    if !alt_shell {
+                        return CallNextHookEx(None, code, wparam, lparam);
+                    }
+                }
                 let mut sc = kb.scanCode;
                 let mut ext = kb.flags.0 & LLKHF_EXTENDED.0 != 0;
                 if sc == 0 {
