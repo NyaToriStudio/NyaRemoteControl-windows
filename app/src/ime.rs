@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use nya_proto::pb::{self, input_msg::Ev};
 use winit::dpi::{PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, Ime, KeyEvent};
-use winit::keyboard::{Key, ModifiersState, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::Window;
 
 use crate::render::fit;
@@ -179,7 +179,13 @@ impl LocalIme {
                 let shortcut_mod = mods.control_key() || mods.alt_key() || mods.super_key();
                 if !shortcut_mod {
                     if let Some(txt) = event.text.as_deref() {
-                        if !txt.is_empty() && !txt.chars().any(|c| c.is_control()) {
+                        // Uncomposed plain Space (" ") must travel as a physical Space scancode
+                        // rather than Unicode text (VK_PACKET) so space-based shortcuts (video
+                        // play/pause, hold-for-2x, pan/hand tool, page scroll) keep working.
+                        let is_plain_space = txt == " "
+                            && (matches!(event.logical_key, Key::Named(NamedKey::Space))
+                                || matches!(event.physical_key, PhysicalKey::Code(KeyCode::Space)));
+                        if !txt.is_empty() && !is_plain_space && !txt.chars().any(|c| c.is_control()) {
                             session.send_input(Ev::Text(pb::TextInput { text: txt.to_owned() }));
                             self.suppressed_keys.insert(event.physical_key);
                             return true;
