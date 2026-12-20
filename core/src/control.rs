@@ -51,6 +51,7 @@ pub fn config_to_pb(c: &ServerConfig) -> cpb::Config {
         discovery_key: c.discovery_key.clone(),
         custom_relays: !c.sync_client_relays,
         relay_transport: c.relay_transport.clone(),
+        update_channel: c.update_channel.clone(),
     }
 }
 
@@ -67,6 +68,7 @@ pub fn config_from_pb(c: cpb::Config) -> ServerConfig {
         audio: c.audio,
         log_level: c.log_level,
         check_updates: !c.no_update_check,
+        update_channel: c.update_channel.trim().to_ascii_lowercase(),
         public_address: c.public_address,
         sync_client_relays: !c.custom_relays,
         relays: c
@@ -261,7 +263,13 @@ impl ControlClient {
 
     /// Check for a newer release now (waits for the answer from GitHub).
     pub fn check_update(&mut self) -> Result<cpb::UpdateStatus> {
-        match self.call(Req::CheckUpdate(cpb::CheckUpdate {}))? {
+        self.check_update_on(None)
+    }
+
+    /// Check for a newer release on an optional override `channel`.
+    pub fn check_update_on(&mut self, channel: Option<nya_win::update::Channel>) -> Result<cpb::UpdateStatus> {
+        let ch = channel.map(|c| c.as_str().to_owned()).unwrap_or_default();
+        match self.call(Req::CheckUpdate(cpb::CheckUpdate { channel: ch }))? {
             Resp::Status(s) => Ok(s.update.unwrap_or_default()),
             other => Err(unexpected(other)),
         }

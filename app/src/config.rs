@@ -231,6 +231,9 @@ pub struct ClientConfig {
     /// Look for a new version when starting (installing is the user's choice).
     #[serde(default = "yes")]
     pub check_updates: bool,
+    /// Release channel: None = smart default from current version, or Some("stable" | "beta").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_channel: Option<String>,
     /// Closing the launcher keeps the program in the tray (else it quits).
     #[serde(default = "yes")]
     pub close_to_tray: bool,
@@ -255,6 +258,7 @@ impl Default for ClientConfig {
             version: CONFIG_VERSION,
             client_name: String::new(),
             check_updates: true,
+            update_channel: None,
             close_to_tray: true,
             tabbed_sessions: false,
             relays: Vec::new(),
@@ -307,6 +311,11 @@ impl ClientConfig {
         std::fs::create_dir_all(dir)?;
         std::fs::write(dir.join("client.toml"), toml::to_string_pretty(self)?)?;
         Ok(())
+    }
+
+    /// Resolved update channel (explicit user choice, or smart default from current version).
+    pub fn effective_update_channel(&self) -> nya_win::update::Channel {
+        nya_win::update::Channel::resolve(self.update_channel.as_deref(), env!("CARGO_PKG_VERSION"))
     }
 
     /// Find index by name, address, or `fp:` certificate fingerprint.
@@ -536,5 +545,17 @@ grab_keyboard = false
     fn old_entries_keep_their_names() {
         let c: ClientConfig = toml::from_str("[[hosts]]\nname = \"公司\"\naddress = \"10.0.0.1\"\n").unwrap();
         assert!(c.hosts[0].custom_name && c.hosts[0].settings.is_none());
+        assert_eq!(c.update_channel, None);
+    }
+
+    #[test]
+    fn update_channel_persistence() {
+        let mut c = ClientConfig::default();
+        assert_eq!(c.update_channel, None);
+        c.update_channel = Some("beta".into());
+        assert_eq!(c.effective_update_channel(), nya_win::update::Channel::Beta);
+        let round: ClientConfig = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(round.update_channel.as_deref(), Some("beta"));
+        assert_eq!(round.effective_update_channel(), nya_win::update::Channel::Beta);
     }
 }

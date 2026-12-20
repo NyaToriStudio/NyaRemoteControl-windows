@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 pub const ENCODERS: [&str; 5] = ["auto", "nvenc", "qsv", "amf", "software"];
 pub const RELAY_TRANSPORTS: [&str; 3] = ["auto", "udp", "tcp"];
+pub const UPDATE_CHANNELS: [&str; 2] = ["stable", "beta"];
 
 /// `server.toml`
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +29,8 @@ pub struct ServerConfig {
     pub log_level: String,
     /// Look for new versions on GitHub Releases (installing is always manual).
     pub check_updates: bool,
+    /// Release channel: "" (auto from current version) | "stable" | "beta".
+    pub update_channel: String,
     /// Addresses clients reach this computer at from elsewhere (port
     /// forwarding, frp: `host:port`, comma separated), put in pairing links
     /// before the local IPs. Only the link uses it.
@@ -55,6 +58,7 @@ impl Default for ServerConfig {
             audio: true,
             log_level: "info".into(),
             check_updates: true,
+            update_channel: String::new(),
             public_address: String::new(),
             sync_client_relays: true,
             relays: Vec::new(),
@@ -104,7 +108,17 @@ impl ServerConfig {
         if !rt.is_empty() && !RELAY_TRANSPORTS.contains(&rt.as_str()) {
             bail!("未知中继传输方式 {:?}（可选：{}）", self.relay_transport, RELAY_TRANSPORTS.join(" / "));
         }
+        let uc = self.update_channel.trim().to_ascii_lowercase();
+        if !uc.is_empty() && !UPDATE_CHANNELS.contains(&uc.as_str()) {
+            bail!("未知更新通道 {:?}（可选：{}，留空按当前版本自动选择）", self.update_channel, UPDATE_CHANNELS.join(" / "));
+        }
         Ok(())
+    }
+
+    /// Resolved update channel (explicit setting, or smart default from current version).
+    pub fn effective_update_channel(&self) -> nya_win::update::Channel {
+        let configured = self.update_channel.trim();
+        nya_win::update::Channel::resolve((!configured.is_empty()).then_some(configured), env!("CARGO_PKG_VERSION"))
     }
 
     /// Do the settings the host (helper) reads at startup differ?
@@ -119,5 +133,25 @@ impl ServerConfig {
         } else {
             self.name.clone()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_channel_validation_and_default() {
+        let mut cfg = ServerConfig::default();
+        assert_eq!(cfg.update_channel, "");
+        assert!(cfg.validate().is_ok());
+        cfg.update_channel = "stable".into();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.effective_update_channel(), nya_win::update::Channel::Stable);
+        cfg.update_channel = "BETA".into();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.effective_update_channel(), nya_win::update::Channel::Beta);
+        cfg.update_channel = "nightly".into();
+        assert!(cfg.validate().is_err());
     }
 }

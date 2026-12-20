@@ -56,14 +56,30 @@ fn now() -> u64 {
 }
 
 impl App {
+    pub(super) fn update_busy(&self) -> bool {
+        self.updates.busy()
+    }
+
+    pub(super) fn reset_update_for_channel_change(&mut self) {
+        if self.updates.busy() {
+            return;
+        }
+        self.updates = Updates::new();
+    }
+
     pub(super) fn check_update(&mut self) {
         if self.updates.busy() {
             return;
         }
+        let channel = self.cfg.effective_update_channel();
         self.updates.info.state = "checking";
         self.push_state();
         let ui = self.ui_tx.clone();
-        std::thread::spawn(move || ui.send(UiEvent::UpdateChecked(gh::latest(gh::WINDOWS_REPO).map_err(|e| format!("{e:#}")))));
+        std::thread::spawn(move || {
+            ui.send(UiEvent::UpdateChecked(
+                gh::latest_for_channel(gh::WINDOWS_REPO, channel).map_err(|e| format!("{e:#}")),
+            ))
+        });
     }
 
     pub(super) fn on_update_checked(&mut self, r: Result<Release, String>) {

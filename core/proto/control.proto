@@ -149,7 +149,9 @@ message UpdateStatus {
   uint64 checked_unix = 8; // last successful check (0 = never)
 }
 
-message CheckUpdate {}
+message CheckUpdate {
+  string channel = 1; // optional override: "" (use config) | stable | beta
+}
 message ApplyUpdate {}
 
 message Host {
@@ -212,6 +214,7 @@ message Config {
   string discovery_key = 13;       // since 3
   bool custom_relays = 14;         // since 3; inverted sync_client_relays (false = sync_client_relays true)
   string relay_transport = 15;     // since 3; auto | udp | tcp (empty = auto)
+  string update_channel = 16;      // since 3; "" (auto) | stable | beta
 }
 
 // Replaces the whole config; the service validates, saves and applies it.

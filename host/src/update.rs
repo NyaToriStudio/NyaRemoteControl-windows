@@ -69,16 +69,25 @@ pub async fn run(state: Arc<State>) {
 
 /// Look for a newer release now; returns the status afterwards.
 pub async fn check(state: &Arc<State>) -> cpb::UpdateStatus {
+    check_on(state, None).await
+}
+
+/// Look for a newer release on an optional override `channel`; returns the status afterwards.
+pub async fn check_on(state: &Arc<State>, channel_override: Option<gh::Channel>) -> cpb::UpdateStatus {
     let u = &state.updates;
     if u.busy() {
         return u.status();
     }
+    let channel = channel_override.unwrap_or_else(|| state.config().effective_update_channel());
     u.set(|s| s.state = St::Checking as i32);
-    let r = tokio::task::spawn_blocking(|| gh::latest(gh::WINDOWS_REPO)).await.map_err(anyhow::Error::from).and_then(|r| r);
+    let r = tokio::task::spawn_blocking(move || gh::latest_for_channel(gh::WINDOWS_REPO, channel))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
     match r {
         Ok(rel) => {
             let newer = gh::is_newer(&rel.version, env!("CARGO_PKG_VERSION"));
-            tracing::info!("update check: latest {} ({})", rel.version, if newer { "newer" } else { "not newer" });
+            tracing::info!("update check ({}): latest {} ({})", channel.as_str(), rel.version, if newer { "newer" } else { "not newer" });
             u.set(|s| {
                 s.state = if newer { St::Available } else { St::UpToDate } as i32;
                 s.latest = rel.version.clone();
@@ -90,7 +99,7 @@ pub async fn check(state: &Arc<State>) -> cpb::UpdateStatus {
             *u.release.lock().unwrap() = newer.then_some(rel);
         }
         Err(e) => {
-            tracing::warn!("update check: {e:#}");
+            tracing::warn!("update check ({}): {e:#}", channel.as_str());
             u.set(|s| {
                 s.state = St::Failed as i32;
                 s.message = format!("检查更新失败：{e:#}");

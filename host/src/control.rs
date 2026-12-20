@@ -81,8 +81,21 @@ async fn handle(mut pipe: NamedPipeServer, state: &Arc<State>) -> Result<()> {
         let admin = *admin.get_or_insert_with(|| state.mode == Mode::Standalone || crate::winutil::pipe_client_is_admin(&pipe));
         let resp = match req.req {
             // Talks to GitHub; anyone may ask (the answer is in the public status too).
-            Some(Req::CheckUpdate(_)) => {
-                crate::update::check(state).await;
+            Some(Req::CheckUpdate(cu)) => {
+                let raw = cu.channel.trim();
+                let ch = if raw.is_empty() {
+                    None
+                } else {
+                    match nya_win::update::Channel::parse(raw) {
+                        Some(c) => Some(c),
+                        None => {
+                            let resp = err(Code::Invalid, format!("未知更新通道 {raw:?}（可选：stable / beta）"));
+                            write_msg(&mut pipe, &cpb::Response { id: req.id, resp: Some(resp) }).await?;
+                            continue;
+                        }
+                    }
+                };
+                crate::update::check_on(state, ch).await;
                 Resp::Status(state.status(admin))
             }
             Some(Req::ApplyUpdate(_)) if admin => match crate::update::apply(state) {
@@ -210,7 +223,7 @@ fn set_config(state: &State, new: ServerConfig) -> Result<cpb::SetConfigReply> {
         state.rebind.notify_one();
         notes.push(format!("已改为监听 [{}]:{}，当前连接会断开", new.bind, new.port));
     }
-    if new.check_updates && !old.check_updates {
+    if new.check_updates && (!old.check_updates || new.effective_update_channel() != old.effective_update_channel()) {
         state.updates.wake.notify_one();
     }
     let needs_restart = new.log_level != old.log_level;

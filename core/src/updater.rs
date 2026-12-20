@@ -67,8 +67,13 @@ impl Outcome {
 
 /// Look for a newer release from this program (no service to ask).
 pub fn check_here() -> Result<(crate::control_pb::UpdateStatus, Option<nya_win::update::Release>)> {
+    check_here_on(nya_win::update::Channel::default_for_version(env!("CARGO_PKG_VERSION")))
+}
+
+/// Look for a newer release on `channel` from this program (no service to ask).
+pub fn check_here_on(channel: nya_win::update::Channel) -> Result<(crate::control_pb::UpdateStatus, Option<nya_win::update::Release>)> {
     use crate::control_pb::update_status::State as St;
-    let rel = nya_win::update::latest(nya_win::update::WINDOWS_REPO)?;
+    let rel = nya_win::update::latest_for_channel(nya_win::update::WINDOWS_REPO, channel)?;
     let current = env!("CARGO_PKG_VERSION");
     let newer = nya_win::update::is_newer(&rel.version, current);
     let s = crate::control_pb::UpdateStatus {
@@ -86,7 +91,13 @@ pub fn check_here() -> Result<(crate::control_pb::UpdateStatus, Option<nya_win::
 /// Without a service that updates itself: download the newer installer
 /// and start it normally (its window, the user's choices).
 pub fn install_here() -> Result<String> {
-    let (_, rel) = check_here()?;
+    install_here_on(nya_win::update::Channel::default_for_version(env!("CARGO_PKG_VERSION")))
+}
+
+/// Without a service that updates itself: download the newer installer on
+/// `channel` and start it normally.
+pub fn install_here_on(channel: nya_win::update::Channel) -> Result<String> {
+    let (_, rel) = check_here_on(channel)?;
     let Some(rel) = rel else { bail!("已经是最新版本") };
     let installer = nya_win::update::download_installer(&rel, &update_dir().join("download"), &mut |_, _| {})?;
     Command::new(&installer).spawn().context("启动安装程序")?;

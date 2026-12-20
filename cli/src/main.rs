@@ -69,6 +69,9 @@ enum Cmd {
     Update {
         #[arg(long)]
         install: bool,
+        /// 更新通道：stable（稳定版）或 beta（Beta 版，含预发布）；默认跟随配置或当前版本
+        #[arg(long, value_name = "stable|beta")]
+        channel: Option<String>,
     },
     /// 更新程序本身（由服务启动，见 nya_server_core::updater）
     #[command(hide = true)]
@@ -154,13 +157,20 @@ fn real_main(cli: Cli) -> Result<()> {
             println!("{}", b.disconnect("")?);
             Ok(())
         }
-        Cmd::Update { install } => {
+        Cmd::Update { install, channel } => {
+            let ch = match channel.as_deref() {
+                Some(raw) => Some(
+                    nya_win::update::Channel::parse(raw)
+                        .ok_or_else(|| anyhow::anyhow!("未知更新通道 {raw:?}（可选：stable / beta）"))?,
+                ),
+                None => None,
+            };
             let mut b = Backend::service(TOOL)?;
-            let s = b.check_update()?;
+            let s = b.check_update_on(ch)?;
             println!("当前版本 {}，最新版本 {}", s.current, if s.latest.is_empty() { "未知" } else { &s.latest });
             use nya_server_core::control_pb::update_status::State as St;
             match St::try_from(s.state) {
-                Ok(St::Available) if install => println!("{}", b.apply_update()?.0),
+                Ok(St::Available) if install => println!("{}", b.apply_update_on(ch)?.0),
                 Ok(St::Available) => println!("有新版本，运行 nya-server update --install 安装（{}）", s.page),
                 Ok(St::Failed) => bail!("{}", s.message),
                 _ => println!("已经是最新版本"),

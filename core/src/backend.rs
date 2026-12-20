@@ -164,9 +164,25 @@ impl Backend {
 
     /// Look for a newer release: through the service, or from here.
     pub fn check_update(&mut self) -> Result<cpb::UpdateStatus> {
+        self.check_update_on(None)
+    }
+
+    /// Look for a newer release on an optional override `channel`.
+    pub fn check_update_on(&mut self, channel: Option<nya_win::update::Channel>) -> Result<cpb::UpdateStatus> {
         match self {
-            Backend::Live(c) if self_updates(c) => c.check_update(),
-            _ => crate::updater::check_here().map(|(s, _)| s),
+            Backend::Live(c) if self_updates(c) => c.check_update_on(channel),
+            Backend::Offline(d) => {
+                let ch = channel.unwrap_or_else(|| {
+                    ServerConfig::load_or_create(d)
+                        .map(|c| c.effective_update_channel())
+                        .unwrap_or_else(|_| nya_win::update::Channel::default_for_version(env!("CARGO_PKG_VERSION")))
+                });
+                crate::updater::check_here_on(ch).map(|(s, _)| s)
+            }
+            Backend::Live(_) => {
+                let ch = channel.unwrap_or_else(|| nya_win::update::Channel::default_for_version(env!("CARGO_PKG_VERSION")));
+                crate::updater::check_here_on(ch).map(|(s, _)| s)
+            }
         }
     }
 
@@ -176,9 +192,25 @@ impl Backend {
     /// window; returns `true` then (the caller should exit so the installer
     /// can replace it).
     pub fn apply_update(&mut self) -> Result<(String, bool)> {
+        self.apply_update_on(None)
+    }
+
+    /// Install the newer release on an optional override `channel`.
+    pub fn apply_update_on(&mut self, channel: Option<nya_win::update::Channel>) -> Result<(String, bool)> {
         match self {
             Backend::Live(c) if self_updates(c) => c.apply_update().map(|m| (m, false)),
-            _ => crate::updater::install_here().map(|m| (m, true)),
+            Backend::Offline(d) => {
+                let ch = channel.unwrap_or_else(|| {
+                    ServerConfig::load_or_create(d)
+                        .map(|c| c.effective_update_channel())
+                        .unwrap_or_else(|_| nya_win::update::Channel::default_for_version(env!("CARGO_PKG_VERSION")))
+                });
+                crate::updater::install_here_on(ch).map(|m| (m, true))
+            }
+            Backend::Live(_) => {
+                let ch = channel.unwrap_or_else(|| nya_win::update::Channel::default_for_version(env!("CARGO_PKG_VERSION")));
+                crate::updater::install_here_on(ch).map(|m| (m, true))
+            }
         }
     }
 }

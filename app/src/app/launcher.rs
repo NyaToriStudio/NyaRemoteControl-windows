@@ -207,6 +207,7 @@ impl App {
             "computer": self.client_name(),
             "client_name": self.cfg.client_name,
             "check_updates": self.cfg.check_updates,
+            "update_channel": self.cfg.effective_update_channel().as_str(),
             "close_to_tray": self.cfg.close_to_tray,
             "tabbed_sessions": self.cfg.tabbed_sessions,
             "active_sessions": active_js,
@@ -588,6 +589,21 @@ impl App {
                     self.check_update();
                 }
                 self.save_cfg()
+            })(),
+            "set_update_channel" => (|| {
+                let raw = c.args.get("channel").and_then(Value::as_str).ok_or("缺少 channel")?;
+                let ch = nya_win::update::Channel::parse(raw).ok_or_else(|| format!("未知更新通道：{raw}"))?;
+                if self.update_busy() {
+                    return Err("正在检查或下载更新，请稍后再切换更新通道".into());
+                }
+                let changed = self.cfg.effective_update_channel() != ch;
+                self.cfg.update_channel = Some(ch.as_str().to_owned());
+                self.cfg.save(&self.data_dir).map_err(|e| format!("保存失败：{e:#}"))?;
+                if changed {
+                    self.reset_update_for_channel_change();
+                    self.check_update();
+                }
+                Ok(self.web_state())
             })(),
             "set_client_name" => (|| {
                 let name = c.args.get("name").and_then(Value::as_str).unwrap_or_default().trim().to_owned();
