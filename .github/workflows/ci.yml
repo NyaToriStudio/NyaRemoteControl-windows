@@ -33,7 +33,7 @@ jobs:
       - name: Check out common
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          repository: stevennight/NyaRemoteControl-common
+          repository: NyaToriStudio/NyaRemoteControl-common
           path: common
           persist-credentials: false
 

@@ -371,9 +371,9 @@ cargo build --release      # 会自动用 npm 构建主界面（../common/web）
 需要克隆到同一个父目录下（通过 `../common` 引用公共库）：
 
 ```powershell
-gh repo clone stevennight/NyaRemoteControl-common common
-gh repo clone stevennight/NyaRemoteControl-windows windows
-gh repo clone stevennight/NyaRemoteControl-android android   # 可选：Android 版
+gh repo clone NyaToriStudio/NyaRemoteControl-common common
+gh repo clone NyaToriStudio/NyaRemoteControl-windows windows
+gh repo clone NyaToriStudio/NyaRemoteControl-android android   # 可选：Android 版
 ```
 
 本仓库在 0.7.0 由原来的 NyaRemoteControl-server（改名而来，保留历史）和 NyaRemoteControl-client（历史合并在 `app/` 下）合并而成。
